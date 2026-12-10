@@ -65,8 +65,8 @@ basalt_wrapper:
     fallback_z_hold: 1.5
 
 # --------------------------------------------------------------- SLAM input
-# 2D LiDAR: Slamtec RPLIDAR A1 on the top deck (driver launched separately or
-# via LIDAR_CMD in run_mission.sh; default `sllidar_ros2`).
+# 2D LiDAR: Slamtec RPLIDAR C1 on the top deck (driver launched separately or
+# via LIDAR_CMD in run_mission.sh; default `sllidar_ros2` C1 launch, 460800).
 # It must publish sensor_msgs/LaserScan on /scan (frame: laser_frame).
 
 # ------------------------------------------------------------ navigation
@@ -137,7 +137,7 @@ gcs_telemetry_relay:
 
 # --------------------------------------------------- static TF geometry
 # NIDAR Drone V.6 (260 mm True-X) sensor mounts, base_link = plate center.
-#   RPLIDAR A1 : top LiDAR deck, center, Z = +122 mm (4x silicone damper balls)
+#   RPLIDAR C1  : top LiDAR deck, center, Z = +122 mm (4x silicone damper balls)
 #   OAK-D Lite : front nose TPU bracket, +62 mm forward, +55 mm up, 15 deg
 #                down tilt (CAD spec sec.5 items 9-10)
 static_tf:

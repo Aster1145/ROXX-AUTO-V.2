@@ -24,7 +24,7 @@
 #    SITL_ARGS        Extra args for sim_vehicle.py (sitl mode)
 #    SITL_CMD         Full replacement command for the SITL window (sitl mode)
 #    LIDAR_CMD        2D LiDAR driver command for the 'lidar' window (hw mode)
-#                     default: sllidar_ros2 RPLIDAR A1 launch (LIDAR_PORT
+#                     default: sllidar_ros2 RPLIDAR C1 launch (LIDAR_PORT
 #                     selects the serial device, default /dev/ttyUSB0)
 #
 #  Everything runs inside a detached tmux session named `airmouse`:
@@ -153,9 +153,9 @@ if [[ "$MODE" == "sitl" ]]; then
     tmux new-window -t "$SESSION" -n sitl -c "$WS_DIR"
     tmux send-keys -t "$SESSION:sitl" "$SITL_WIN_CMD" C-m
 else
-    # 2D LiDAR: Slamtec RPLIDAR A1 on the top deck (default driver: sllidar_ros2).
+    # 2D LiDAR: Slamtec RPLIDAR C1 on the top deck (default driver: sllidar_ros2).
     # Override with LIDAR_CMD=... / LIDAR_PORT=... if your setup differs.
-    LIDAR_CMD="${LIDAR_CMD:-ros2 launch sllidar_ros2 sllidar_a1_launch.py serial_port:=${LIDAR_PORT:-/dev/ttyUSB0} frame_id:=laser_frame}"
+    LIDAR_CMD="${LIDAR_CMD:-ros2 launch sllidar_ros2 sllidar_c1_launch.py serial_port:=${LIDAR_PORT:-/dev/ttyUSB0} frame_id:=laser_frame}"
     if ros2 pkg prefix sllidar_ros2 >/dev/null 2>&1 || [[ -n "${LIDAR_CMD_FORCED:-}" ]]; then
         tmux new-window -t "$SESSION" -n lidar -c "$WS_DIR"
         tmux send-keys -t "$SESSION:lidar" "${PREAMBLE} && ${LIDAR_CMD}" C-m

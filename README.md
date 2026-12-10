@@ -29,10 +29,10 @@ it, and run a full mission with one command.
 | **Zerodrag Strix H7** (ArduPilot/Copter) | Flight controller — UART `/dev/ttyHS1` @ **921600** baud |
 | **55 A 4-in-1 ESC** | Speed controller on the 30.5 × 30.5 mm center stack |
 | **T-Motor Velox V2207 V3 1750 KV** ×4 | Propulsion, 5S–6S capable (flown on 6S), 5-inch tri-blades in ducts |
-| **6S1P Li-ion battery** | Samsung INR21700-50S class pack — 25.2 V max / 22.2 V nominal / 18.0 V cutoff |
+| **6S1P Li-ion battery** | **Trydan Tech 5000T** true-tabless 21700 cells (5000 mAh) — 25.2 V max / 22.2 V nominal / 18.0 V cutoff |
 | **OAK-D Lite** (DepthAI, USB 3.1) | Stereo depth + IMU (200 Hz) + onboard Spatial-YOLO; MJPEG video |
 | **Holybro H-Flow** (DroneCAN/UART) | Optical flow + downward ToF (0.08–30 m) + 6-axis IMU — EKF flow+ToF fallback (§8a) |
-| **Slamtec RPLIDAR A1** | 360° 2D laser on the top deck (damped) → `slam_toolbox` mapping via `sllidar_ros2` |
+| **Slamtec RPLIDAR C1** | 360° 2D laser (10 Hz, 12 m) on the top deck (damped) → `slam_toolbox` mapping via `sllidar_ros2` |
 | **ROXX GCS** (desktop) | Ground control station on the TP-Link Archer C6 LAN (5 GHz offline AP) |
 | **TP-Link Archer C6** | Offline 5 GHz Wi-Fi router (no internet) |
 
@@ -52,16 +52,17 @@ folder). Key numbers, straight from the spec:
   (Z = +41 mm) + nose-mounted OAK-D Lite · Tier 4 = top LiDAR deck
   (Z = +116 mm) on 4× silicone damper balls.
 * **Power train:** T-Motor **Velox V2207 V3 1750 KV** (5S–6S) on the
-  **55 A 4-in-1 ESC**, **6S1P** Li-ion pack (25.2 / 22.2 / 18.0 V,
-  5000 mAh ≈ 111 Wh class), 12 V buck for the compute/sensor rail.
-  AUW ≈ 1.05 kg with the pack; ~4:1 thrust-to-weight on 6S (hover ≈ 26 %
-  throttle); expected mapping endurance **27–30 min**.
+  **55 A 4-in-1 ESC**, **6S1P** pack built on **Trydan Tech 5000T**
+  true-tabless 21700 cells (5000 mAh, 25.2 / 22.2 / 18.0 V ≈ 108 Wh),
+  12 V buck for the compute/sensor rail. AUW ≈ 1.05 kg with the pack;
+  ~4:1 thrust-to-weight on 6S (hover ≈ 26 % throttle); expected mapping
+  endurance **27–30 min**.
 * **Sensor mounts** (`base_link` = plate center, FLU; these are the defaults
   in `static_tf` and both config files):
 
   | Sensor | x [m] | y [m] | z [m] | tilt |
   |---|---|---|---|---|
-  | RPLIDAR A1 (`laser_frame`) | 0 | 0 | +0.122 | level, on dampers |
+  | RPLIDAR C1 (`laser_frame`) | 0 | 0 | +0.122 | level, on dampers |
   | OAK-D Lite (`oakd_frame`) | +0.062 | 0 | +0.055 | 15° nose-down |
   | H-Flow (ToF/flow, belly) | 0 | −0.026 | −0.03 | lens straight down |
 
@@ -76,6 +77,9 @@ folder). Key numbers, straight from the spec:
 * **As-built deviations from the CAD BOM** (CAD was drafted with earlier
   choices; the assembly mounts are identical): Strix H7 (not Kakute H7),
   55 A 4-in-1 ESC (not Tekko32 50 A), Velox V2207 V3 1750 KV (not 1800 KV),
+  **RPLIDAR C1** on the top deck (not A1 — lighter/smaller, same damper
+  deck; `sllidar_ros2` C1 launch, 460800 baud), **Trydan Tech 5000T**
+  tabless 21700s for the 6S1P pack (5000 mAh class, as specced), and the
   Holybro **H-Flow** replaces the underside PMW3901 flow sensor (same belly
   mount; H-Flow adds ToF + IMU — see §8a).
 
@@ -241,7 +245,7 @@ SITL_ARGS="--console" ./run_mission.sh sitl          # no MAVProxy map window
 Runs on the Radxa Dragon Q6A. **Propellers off for bench tests.**
 
 ```bash
-# LiDAR driver starts automatically (RPLIDAR A1 via sllidar_ros2).
+# LiDAR driver starts automatically (RPLIDAR C1 via sllidar_ros2).
 # Serial device defaults to /dev/ttyUSB0 — override with LIDAR_PORT=... or
 # supply your own LIDAR_CMD (anything publishing /scan).
 LIDAR_PORT=/dev/ttyUSB0 ./run_mission.sh hw

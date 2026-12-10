@@ -18,7 +18,7 @@ from launch_ros.actions import Node
 def generate_launch_description():
     args = [
         DeclareLaunchArgument('use_sim_time', default_value='false'),
-        # base_link -> laser_frame (RPLIDAR A1 on the top LiDAR deck, Z=+122 mm)
+        # base_link -> laser_frame (RPLIDAR C1 on the top LiDAR deck, Z=+122 mm)
         DeclareLaunchArgument('laser_x', default_value='0.0'),
         DeclareLaunchArgument('laser_y', default_value='0.0'),
         DeclareLaunchArgument('laser_z', default_value='0.122'),
