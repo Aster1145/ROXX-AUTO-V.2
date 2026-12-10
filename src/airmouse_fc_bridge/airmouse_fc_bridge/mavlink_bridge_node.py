@@ -39,7 +39,7 @@ import rclpy
 from rclpy.node import Node
 from geometry_msgs.msg import Twist, PoseStamped
 from nav_msgs.msg import Odometry
-from sensor_msgs.msg import BatteryState, Imu, NavSatFix
+from sensor_msgs.msg import BatteryState, Imu, NavSatFix, Range
 from std_msgs.msg import Bool, String
 from std_srvs.srv import Trigger
 
@@ -190,6 +190,9 @@ class MavlinkBridge(Node):
         self._odom_pub = self.create_publisher(Odometry, '/fc/local_position', 10)
         self._gps_pub = self.create_publisher(NavSatFix, '/fc/gps', 10)
         self._statustext_pub = self.create_publisher(String, '/fc/statustext', 10)
+        # Holybro H-Flow (optical flow + downward ToF rangefinder)
+        self._flow_pub = self.create_publisher(String, '/fc/optical_flow', 10)
+        self._rangefinder_pub = self.create_publisher(Range, '/fc/rangefinder', 10)
 
         self.create_subscription(Twist, '/cmd_vel', self._on_cmd_vel, 10)
         self.create_subscription(PoseStamped, '/setpoint/pose',
@@ -300,6 +303,29 @@ class MavlinkBridge(Node):
             st.data = msg.text
             self._statustext_pub.publish(st)
             self.get_logger().info(f'FC: {msg.text}')
+        elif t == 'OPTICAL_FLOW':
+            flow = String()
+            flow.data = json.dumps({
+                'quality': int(msg.quality),
+                'flow_x': float(msg.flow_x),
+                'flow_y': float(msg.flow_y),
+                'flow_comp_m_x': float(msg.flow_comp_m_x),
+                'flow_comp_m_y': float(msg.flow_comp_m_y),
+                'ground_distance_m': float(msg.ground_distance),
+            })
+            self._flow_pub.publish(flow)
+        elif t == 'DISTANCE_SENSOR':
+            # downward ToF (MAV_SENSOR_ROTATION_PITCH_270 = 25); accept any
+            # single-sensor rig as well so bench setups still light up GCS
+            rng = Range()
+            rng.header.stamp = self.get_clock().now().to_msg()
+            rng.header.frame_id = 'rangefinder_down'
+            rng.radiation_type = Range.INFRARED
+            rng.field_of_view = 0.06
+            rng.min_range = msg.min_distance / 100.0
+            rng.max_range = msg.max_distance / 100.0
+            rng.range = msg.current_distance / 100.0
+            self._rangefinder_pub.publish(rng)
         elif t == 'HOME_POSITION':
             pass  # reserved for RTL planning fallback
 

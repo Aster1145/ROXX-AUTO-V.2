@@ -27,6 +27,7 @@ it, and run a full mission with one command.
 | **Radxa Dragon Q6A** (Qualcomm QCS6490) | Companion computer running this ROS 2 workspace (WLAN `192.168.0.10`) |
 | **Zerodrag Strix H7** (ArduPilot/Copter) | Flight controller — UART `/dev/ttyHS1` @ **921600** baud |
 | **OAK-D Lite** (DepthAI, USB 3.1) | Stereo depth + IMU (200 Hz) + onboard Spatial-YOLO; MJPEG video |
+| **Holybro H-Flow** (DroneCAN/UART) | Optical flow + downward ToF (0.08–30 m) + 6-axis IMU — EKF flow+ToF fallback (§8a) |
 | **2D LiDAR** | Horizontal laser for `slam_toolbox` 2D mapping (any driver publishing `/scan`) |
 | **ROXX GCS** (desktop) | Ground control station on the TP-Link Archer C6 LAN (5 GHz offline AP) |
 | **TP-Link Archer C6** | Offline 5 GHz Wi-Fi router (no internet) |
@@ -296,6 +297,62 @@ rosbridge publishes on `/airmouse/gcs_command`), forwarded to `/fc/cmd`:
 (map = slam_toolbox grid, `zlib+base64|int8`, `-1` unknown / `0` free /
 `100` occupied, row-major `y*width + x`) to `gcs_telemetry_relay.gcs_host`.
 Disable with `udp_enabled: false`.
+
+## 8a. Holybro H-Flow (optical flow + downward ToF) integration
+
+The **Holybro H-Flow** (3-in-1: optical flow + ToF 0.08–30 m + 6-axis IMU,
+low-light ready >5 lux with built-in IR LED, 15.2 g) is the flow/rangefinder
+sensor this stack and the ROXX GCS are designed around — the GCS parses
+`OPTICAL_FLOW` + `DISTANCE_SENSOR` and its `FLOW_TOF_FALLBACK` EKF failover
+(Set 1 VIO → Set 2 flow+ToF in low-lux corridors) expects exactly this pair.
+
+**Wiring (to the Zerodrag Strix H7):**
+
+* **DroneCAN (recommended)** — H-Flow CAN → Strix H7 CAN (use a 120 Ω
+  terminator at the bus end). Single cable, hot-pluggable.
+* **Alternative: UART MAVLink** — H-Flow serial → a free FC UART
+  (`SERIALx_PROTOCOL = 2`).
+
+**ArduPilot parameters** (matches the ROXX GCS parameter templates, adapted
+for the H-Flow — the GCS ParametersPanel ships the full set):
+
+| Param | H-Flow over CAN | H-Flow over UART | Notes |
+|---|---|---|---|
+| `FLOW_TYPE` | **6** (DroneCAN) | **5** (MAVLink) | reboot required |
+| `RNGFND1_TYPE` | **24** (DroneCAN) | **10** (MAVLink) | reboot required |
+| `RNGFND1_ORIENT` | 25 | 25 | downward (PITCH_270) |
+| `RNGFND1_MIN_CM` | 8 | 8 | H-Flow min 80 mm |
+| `RNGFND1_MAX_CM` | 3000 | 3000 | H-Flow max 30 m (800 = 8 m indoor) |
+| `FLOW_FXSCALER` / `FLOW_FYSCALER` | 0 / 0 | 0 / 0 | |
+| `FLOW_POS_Z` | measured | measured | sensor Z offset below FC [m] |
+
+EKF3 source sets (GCS failover template — **Set 1 = VIO primary,
+Set 2 = flow+ToF fallback**):
+
+```
+EK3_SRC1_POSXY=6  EK3_SRC1_VELXY=6  EK3_SRC1_POSZ=2  EK3_SRC1_YAW=6   # VIO + ToF
+EK3_SRC2_POSXY=0  EK3_SRC2_VELXY=5  EK3_SRC2_POSZ=2  EK3_SRC2_YAW=0   # Flow + ToF
+VISO_TYPE=1  VISO_DELAY_MS=50  VISO_POS_M_NSE=0.15
+AHRS_EKF_TYPE=3  COMPASS_ENABLE=0  GPS_TYPE=0
+```
+
+**Mounting:** belly of the airframe, lens pointing straight down, the case
+arrow aligned with body **X (forward)**; soft/vibration-isolated mount; keep
+clear of prop-wash and >8 cm from the ground at landing. `FLOW_POS_Z` = the
+sensor's Z distance from the CoG.
+
+**What this workspace does with it:**
+
+* `mavlink_bridge_node` parses `OPTICAL_FLOW` + `DISTANCE_SENSOR` from the FC
+  → `/fc/optical_flow` (JSON: quality, flow-compensated m/s) and
+  `/fc/rangefinder` (`sensor_msgs/Range`).
+* `gcs_telemetry_relay` streams `flowQuality` / `flowVx` / `flowVy` /
+  `tofRangeM` to the ROXX GCS (flow gauge + ToF readout light up).
+* `sim_maze_harness` mimics the H-Flow in SITL (mock `OPTICAL_FLOW` +
+  `DISTANCE_SENSOR` at 10 Hz, quality decaying with height) — so the GCS
+  flow/ToF panels and the EKF flow-fusion path can be tested with no hardware.
+  To fly the fusion in SITL set `FLOW_TYPE = 5` (MAVLink mock stream) or
+  `FLOW_TYPE = 10` (ArduPilot's native simulated flow).
 
 ## 9. Key ROS interfaces
 

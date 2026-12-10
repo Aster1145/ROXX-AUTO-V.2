@@ -304,6 +304,20 @@ class SimMazeHarness(Node):
         self.create_timer(2.0, self._publish_ground_truth_map)
         self.create_timer(1.0, self._publish_gt_survivors)
 
+        # Holybro H-Flow mimic: optical flow + downward ToF @ 10 Hz
+        self._last_flow_pose = None
+        self._flow_pub_ros = None
+        self._rng_pub_ros = None
+        if self._pose_source != 'mavlink':
+            # standalone mode has no MAVLink peer -> publish ROS topics directly
+            from std_msgs.msg import String as _String
+            self._flow_pub_ros = self.create_publisher(_String,
+                                                       '/fc/optical_flow', 10)
+            from sensor_msgs.msg import Range as _Range
+            self._rng_pub_ros = self.create_publisher(_Range,
+                                                      '/fc/rangefinder', 10)
+        self.create_timer(0.1, self._publish_flow_tof)
+
         self.get_logger().info(
             f'sim harness up (pose_source={self._pose_source}, '
             f'arena={self._size}m, segments={len(self._segments)})')
@@ -534,6 +548,66 @@ class SimMazeHarness(Node):
         msg.step = msg.width * 3
         msg.data = np.ascontiguousarray(img).tobytes()
         self._img_pub.publish(msg)
+
+    def _publish_flow_tof(self):
+        """Mimic a Holybro H-Flow: OPTICAL_FLOW + downward DISTANCE_SENSOR.
+
+        Sent as MAVLink on the sim-pose link so mavproxy fans it out to
+        ArduPilot SITL (fuse with FLOW_TYPE=5/10) and to the ROXX GCS native
+        telemetry (flow gauge + ToF readout). Standalone mode publishes the
+        ROS topics directly instead.
+        """
+        pose = self._get_pose()
+        now = time.monotonic()
+        prev = self._last_flow_pose
+        self._last_flow_pose = (pose['x'], pose['y'], pose['yaw'], now)
+
+        # ToF: true height above the floor (H-Flow spec: 0.08 - 30 m)
+        tof_m = max(0.08, min(30.0, pose['z'] + float(
+            self._rng.normal(0.0, 0.01))))
+        # Flow: body-frame horizontal velocity (m/s), quality decays with height
+        v_fwd = v_left = 0.0
+        if prev is not None:
+            dt = max(1e-3, now - prev[3])
+            vx = (pose['x'] - prev[0]) / dt
+            vy = (pose['y'] - prev[1]) / dt
+            cy, sy = math.cos(pose['yaw']), math.sin(pose['yaw'])
+            v_fwd = vx * cy + vy * sy
+            v_left = -vx * sy + vy * cy
+        quality = int(max(0, min(255, 255 - pose['z'] * 25)))
+
+        if self._mav is not None:
+            try:
+                self._mav.mav.distance_sensor_send(
+                    int(now * 1000) & 0xFFFFFFFF,
+                    8, 3000, int(tof_m * 100),   # min/max/current [cm]
+                    1, 0, 25, 255)               # IR, id0, DOWN, cov unknown
+                self._mav.mav.optical_flow_send(
+                    int(now * 1e6) & 0xFFFFFFFFFFFFFFFF,
+                    0, 0, 0,                     # sensor_id, raw flow (rad)
+                    float(v_fwd), float(v_left), # flow-compensated velocity m/s
+                    quality, tof_m)
+            except Exception:
+                pass
+        elif self._flow_pub_ros is not None:
+            import json as _json
+            flow = String()
+            flow.data = _json.dumps({
+                'quality': quality, 'flow_x': 0, 'flow_y': 0,
+                'flow_comp_m_x': round(v_fwd, 3),
+                'flow_comp_m_y': round(v_left, 3),
+                'ground_distance_m': round(tof_m, 3)})
+            self._flow_pub_ros.publish(flow)
+            from sensor_msgs.msg import Range as _Range
+            rng = _Range()
+            rng.header.stamp = self.get_clock().now().to_msg()
+            rng.header.frame_id = 'rangefinder_down'
+            rng.radiation_type = _Range.INFRARED
+            rng.field_of_view = 0.06
+            rng.min_range = 0.08
+            rng.max_range = 30.0
+            rng.range = tof_m
+            self._rng_pub_ros.publish(rng)
 
     def _publish_gt_survivors(self):
         msg = String()

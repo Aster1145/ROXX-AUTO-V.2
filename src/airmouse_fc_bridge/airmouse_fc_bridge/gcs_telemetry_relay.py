@@ -49,7 +49,7 @@ import numpy as np
 import rclpy
 from rclpy.node import Node
 from nav_msgs.msg import OccupancyGrid, Odometry
-from sensor_msgs.msg import BatteryState, Imu
+from sensor_msgs.msg import BatteryState, Imu, Range
 from std_msgs.msg import String
 from vision_msgs.msg import Detection3DArray
 
@@ -91,6 +91,8 @@ class GcsTelemetryRelay(Node):
         self.declare_parameter('statustext_topic', '/fc/statustext')
         self.declare_parameter('oakd_status_topic', '/oakd/status')
         self.declare_parameter('vio_status_topic', '/vio/status')
+        self.declare_parameter('flow_topic', '/fc/optical_flow')
+        self.declare_parameter('rangefinder_topic', '/fc/rangefinder')
 
         # camera model for 2D-box projection of spatial detections
         self.declare_parameter('image_width', 640)
@@ -128,6 +130,8 @@ class GcsTelemetryRelay(Node):
         self._vio_active = False
         self._last_vio_t = 0.0
         self._last_local_z = None
+        self._flow = None            # Holybro H-Flow optical flow sample
+        self._tof_range = None       # downward ToF range [m]
 
         # ---- UDP socket (legacy) -------------------------------------------
         self._sock = None
@@ -168,6 +172,10 @@ class GcsTelemetryRelay(Node):
                                  self._on_oakd_status, 10)
         self.create_subscription(String, str(g('vio_status_topic')),
                                  self._on_vio_status, 10)
+        self.create_subscription(String, str(g('flow_topic')),
+                                 self._on_optical_flow, 10)
+        self.create_subscription(Range, str(g('rangefinder_topic')),
+                                 self._on_rangefinder, 10)
 
         self._gcs_cmd_pub = self.create_publisher(String, '/fc/cmd', 10)
 
@@ -237,6 +245,16 @@ class GcsTelemetryRelay(Node):
 
     def _on_vio_status(self, msg: String):
         self._vio_active = True    # any status frame means the VIO pipeline runs
+
+    def _on_optical_flow(self, msg: String):
+        try:
+            self._flow = json.loads(msg.data)
+        except (ValueError, TypeError):
+            pass
+
+    def _on_rangefinder(self, msg: Range):
+        if math.isfinite(msg.range) and msg.range > 0.0:
+            self._tof_range = float(msg.range)
 
     # ------------------------------------------------------- GCS detections
     def _on_detections(self, msg: Detection3DArray):
@@ -358,14 +376,21 @@ class GcsTelemetryRelay(Node):
             'oakdFps': self._oakd_fps,
             'detections': self._detections,
         }
+        # Holybro H-Flow: optical flow + downward ToF (GCS FLOW_TOF fallback UI)
+        if self._flow:
+            patch['flowQuality'] = int(self._flow.get('quality', 0))
+            patch['flowVx'] = round(float(self._flow.get('flow_comp_m_x', 0.0)), 3)
+            patch['flowVy'] = round(float(self._flow.get('flow_comp_m_y', 0.0)), 3)
         if self._battery is not None:
             v, c, p = self._battery
             patch['voltage'] = round(float(v), 2)
             patch['current'] = round(float(c), 2)
             patch['percentage'] = round(float(p) * 100.0
                                         if p <= 1.0 else float(p), 1)
-        if self._last_local_z is not None and self._last_local_z > 0:
-            patch['tofRangeM'] = round(self._last_local_z, 2)
+        if self._tof_range is not None:
+            patch['tofRangeM'] = round(self._tof_range, 3)      # real H-Flow ToF
+        elif self._last_local_z is not None and self._last_local_z > 0:
+            patch['tofRangeM'] = round(self._last_local_z, 2)   # altitude stand-in
         if self._status_text:
             patch['statusText'] = self._status_text
         return patch
