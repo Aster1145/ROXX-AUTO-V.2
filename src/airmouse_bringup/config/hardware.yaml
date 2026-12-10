@@ -119,12 +119,19 @@ mission_manager:
     survivors_topic: "/survivors"
 
 # ------------------------------------------------------------- GCS relay
+# ROXX GCS V.2 WebSocket bridge (primary): ws://<drone>:8765
+#   (GCS default ws://192.168.0.10:8765 — protocol adapters
+#    'mavlink_ws_json' and 'rosbridge_v2' both work)
+# Legacy UDP JSON datagrams kept for custom tools / debugging.
 gcs_telemetry_relay:
   ros__parameters:
+    ws_enabled: true
+    ws_port: 8765
+    udp_enabled: true
     gcs_host: "192.168.0.20"    # ROXX GCS laptop on the TP-Link Archer C6 LAN
     gcs_port: 15000
-    telemetry_rate: 5.0         # Hz pose / survivors / mission state
-    map_rate: 0.5               # Hz occupancy grid (zlib+base64 JSON datagrams)
+    telemetry_rate: 5.0         # Hz WS patch + UDP pose / survivors / state
+    map_rate: 0.5               # Hz occupancy grid (UDP only, zlib+base64)
     map_frame: "map"
 
 # --------------------------------------------------- static TF geometry

@@ -244,25 +244,58 @@ victim, approaches to 2.2 m, hovers 5 s, records the survivor (`S1`–`S6` on
 the maze* back home instead of ArduPilot RTL (which would fly into walls
 indoors).
 
-## 8. ROXX GCS data protocol (UDP port 15000)
+## 8. ROXX GCS V.2 integration
 
-JSON datagrams, two types (see `gcs_telemetry_relay.py`):
+This workspace is wire-compatible with **[ROXX-GCS-V.2](https://github.com/Aster1145/ROXX-GCS-V.2)**
+(Tauri + React desktop GCS). Three live channels:
+
+| Channel | Drone side | GCS side | Notes |
+|---|---|---|---|
+| **MAVLink 2** | ArduPilot SITL / Strix H7 | *Native Rust backend*, `udp:0.0.0.0:14550` | telemetry @ 20 Hz, arm/mode/land/kill, guided goto — works out of the box in `sitl` |
+| **Telemetry WS** | `gcs_telemetry_relay` **`ws://<drone>:8765`** | *MAVLink 2 / ROS 2 WebSocket Bridge*, default `ws://192.168.0.10:8765` | pose, mode, battery, detections, commands |
+| **MJPEG video** | `oakd_bridge_node` **`:8080`** | `http://192.168.0.10:8080/stream?topic=/oak/annotated` | default VisionPanel URL, boxes annotated in-stream + drawn client-side |
+
+### WebSocket bridge (port 8765)
+
+The relay accepts **both** GCS protocol adapters — select either
+`mavlink_ws_json` (raw JSON) or `rosbridge_v2` in the GCS connection dialog;
+the server speaks plain JSON bodies (valid for both) and tolerates rosbridge
+`{"op": "subscribe", ...}` frames.
+
+Telemetry patch (5 Hz default, `IncomingTelemetryPatch` schema, ENU —
+x East, y North, z Up, `yawRad` CCW from +X):
 
 ```jsonc
-{"type": "telemetry", "t": 1733800000.0,
- "pose": {"x": 1.2, "y": -3.4, "z": 1.5, "yaw": 1.57},
- "mission_state": {"state": "EXPLORE", "armed": true, "survivors_found": 2},
- "survivors": [{"id": "S1", "found": true, "position": [2.1, 4.3, 0.0], "stamp": 1733799990.2}],
- "detections": [{"label": "S3", "score": 0.91, "x": 1.0, "y": 0.2, "z": -1.2}],
- "fc": {"connected": true, "armed": true, "mode": "GUIDED"}}
-
-{"type": "map", "width": 340, "height": 340, "resolution": 0.05,
- "origin": {"x": -8.5, "y": -8.5, "yaw": 0.0},
- "encoding": "zlib+base64|int8", "data": "eJxjYAAAAQMAfA=="}
+{"pose": {"x": 1.2, "y": -3.4, "z": 1.5, "yawRad": 1.57,
+          "vx": 0.3, "vy": 0.0, "vz": 0.0, "rollDeg": 1.2, "pitchDeg": -0.4},
+ "mode": "GUIDED", "armed": true,
+ "voltage": 15.8, "current": 4.2, "percentage": 78.0,
+ "vioActive": true, "tofRangeM": 1.5, "oakdFps": 19.8,
+ "detections": [{"x1": 0.41, "y1": 0.32, "x2": 0.58, "y2": 0.81,
+                 "label": "S3", "conf": 0.91, "depthM": 3.2}],
+ "statusText": "SURVIVOR CONFIRMED: S2"}
 ```
 
-Map cells are `int8`: `-1` unknown, `0` free, `100` occupied
-(`row-major, y*width + x`).
+Commands accepted (raw `{"type": "MAV_CMD", "command", "params"}` or
+rosbridge publishes on `/airmouse/gcs_command`), forwarded to `/fc/cmd`:
+
+| GCS command | Effect |
+|---|---|
+| `SET_MODE {mode}` | ArduPilot mode (`GUIDED`, `LOITER`, `RTL`, `LAND`, …) |
+| `GOTO {x,y,z}` | guided ENU position setpoint (map frame) |
+| `HOLD` | `LOITER` station-keeping |
+| `LAND` | `LAND` mode descent |
+| `ARM` / `ARM_TOGGLE` | arm / disarm (toggle uses live armed state) |
+| `KILL` | force-disarm (magic `21196`) + `MAV_CMD_DO_FLIGHTTERMINATION` |
+| `MAV_CMD_COMPONENT_ARM_DISARM` | arm/disarm with ArduPilot param semantics |
+| `MAV_CMD_DO_FLIGHTTERMINATION` | emergency ESC cut |
+
+### Legacy UDP JSON (port 15000, custom tools)
+
+`gcs_telemetry_relay` still broadcasts `telemetry` and `map` datagrams
+(map = slam_toolbox grid, `zlib+base64|int8`, `-1` unknown / `0` free /
+`100` occupied, row-major `y*width + x`) to `gcs_telemetry_relay.gcs_host`.
+Disable with `udp_enabled: false`.
 
 ## 9. Key ROS interfaces
 

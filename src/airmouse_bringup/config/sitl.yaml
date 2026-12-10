@@ -117,8 +117,12 @@ mission_manager:
     survivors_topic: "/survivors"
 
 # ------------------------------------------------------------- GCS relay
+# ROXX GCS V.2 WebSocket bridge (primary): ws://127.0.0.1:8765 (or LAN IP)
 gcs_telemetry_relay:
   ros__parameters:
+    ws_enabled: true
+    ws_port: 8765
+    udp_enabled: true
     gcs_host: "127.0.0.1"
     gcs_port: 15000
     telemetry_rate: 5.0

@@ -25,6 +25,7 @@ Modes (ROS parameter ``mode``):
 """
 
 import json
+import math
 import os
 import threading
 import time
@@ -52,6 +53,7 @@ MIN_BLOB_SIZE = 50_000
 
 # OAK-D camera frame (x right, y down, z forward) -> oakd_frame FLU body.
 # x_fwd = z_cam, y_left = -x_cam, z_up = -y_cam
+CAM_HFOV = 1.22173  # rad (~70 deg RGB) — used for detection HUD projection
 
 
 def cam_to_flu(x: float, y: float, z: float):
@@ -65,7 +67,12 @@ class MjpegStream:
         server_version = 'AirMouseMjpeg/1.0'
 
         def do_GET(self):  # noqa: N802 (http.server API)
-            if self.path not in ('/', '/stream', '/stream.mjpg', '/mjpeg'):
+            # Accept web_video_server-style URLs used by ROXX GCS V.2, e.g.
+            #   http://<drone>:8080/stream?topic=/oak/annotated
+            # Query strings are ignored — every GET path serves the MJPEG feed
+            # (annotation boxes are baked into the frames by oakd_bridge).
+            path = self.path.split('?', 1)[0].split('#', 1)[0]
+            if path in ('/favicon.ico',):
                 self.send_error(404)
                 return
             self.send_response(200)
@@ -209,6 +216,7 @@ class OakdBridge(Node):
         self._stop = threading.Event()
         self._model_loaded = False
         self._run_mode = 'starting'
+        self._det_hud = []          # [(label, conf, depth_m, u_norm, v_norm)]
         self._stats = {'frames': 0, 'imu': 0, 'detections': 0, 'errors': 0}
         self._stats_lock = threading.Lock()
 
@@ -272,7 +280,26 @@ class OakdBridge(Node):
 
     def _encode_and_stream(self, frame_bgr: np.ndarray):
         import cv2
-        ok, buf = cv2.imencode('.jpg', frame_bgr,
+        frame = frame_bgr
+        hud = list(self._det_hud)
+        if hud:
+            h, w = frame.shape[:2]
+            fx = w / (2.0 * math.tan(CAM_HFOV / 2.0))   # px focal (square px)
+            for (label, conf, depth, u, v) in hud:
+                px, py = int(u * w), int(v * h)
+                bw = max(12, int(0.6 / max(depth, 0.3) * fx))
+                bh = max(20, int(1.8 / max(depth, 0.3) * fx))
+                color = (0, 220, 255)
+                cv2.rectangle(frame, (px - bw // 2, py - bh // 2),
+                              (px + bw // 2, py + bh // 2), color, 2)
+                cv2.putText(frame, f'{label} {conf:.2f} {depth:.1f}m',
+                            (px - bw // 2, max(12, py - bh // 2 - 6)),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1,
+                            cv2.LINE_AA)
+        cv2.putText(frame, '/oak/annotated', (8, frame.shape[0] - 10),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (160, 160, 160), 1,
+                    cv2.LINE_AA)
+        ok, buf = cv2.imencode('.jpg', frame,
                                [int(cv2.IMWRITE_JPEG_QUALITY), 80])
         if ok:
             self._mjpeg.push(buf.tobytes())
@@ -292,8 +319,32 @@ class OakdBridge(Node):
         if frame is not None:
             self._encode_and_stream(frame)
 
+    @staticmethod
+    def _project_hud(x_fwd: float, y_left: float, z_up: float):
+        """oakd_frame (FLU) point -> normalized image coords (u right, v down)."""
+        depth = max(x_fwd, 0.2)
+        ku = 1.0 / (2.0 * math.tan(CAM_HFOV / 2.0))
+        aspect = 1.6  # 640x400 preview
+        kv = 1.0 / (2.0 * math.tan(2.0 * math.atan(math.tan(CAM_HFOV / 2.0)
+                                                   * aspect) / 2.0))
+        u = 0.5 - (y_left / depth) * ku
+        v = 0.5 - (z_up / depth) * kv
+        return max(0.02, min(0.98, u)), max(0.02, min(0.98, v)), depth
+
     def _on_sim_detections(self, msg: Detection3DArray):
         self._bump('detections', len(msg.detections))
+        hud = []
+        for det in msg.detections:
+            if not det.results:
+                continue
+            res = det.results[0]
+            label = str(getattr(res.hypothesis, 'class_id', 'Target'))
+            conf = float(getattr(res.hypothesis, 'score', 0.0))
+            u, v, depth = self._project_hud(res.pose.pose.position.x,
+                                            res.pose.pose.position.y,
+                                            res.pose.pose.position.z)
+            hud.append((label, conf, depth, u, v))
+        self._det_hud = hud
         out = Detection3DArray()
         out.header.stamp = self.get_clock().now().to_msg()
         out.header.frame_id = 'oakd_frame'
@@ -494,17 +545,20 @@ class OakdBridge(Node):
         out = Detection3DArray()
         out.header.stamp = stamp
         out.header.frame_id = 'oakd_frame'
+        hud = []
         for det in nn_in.detections:
             x, y, z = cam_to_flu(det.spatialCoordinates.x / 1000.0,
                                  det.spatialCoordinates.y / 1000.0,
                                  det.spatialCoordinates.z / 1000.0)
+            label_idx = int(det.label)
+            label = (self._labels[label_idx]
+                     if 0 <= label_idx < len(self._labels) else str(det.label))
+            u, v, depth = self._project_hud(x, y, z)
+            hud.append((label, float(det.confidence), depth, u, v))
             d3 = Detection3D()
             d3.header.stamp = stamp
             d3.header.frame_id = 'oakd_frame'
             hyp = ObjectHypothesisWithPose()
-            label_idx = int(det.label)
-            label = (self._labels[label_idx]
-                     if 0 <= label_idx < len(self._labels) else str(det.label))
             _set_hypothesis(hyp.hypothesis, label, det.confidence)
             hyp.pose.pose.position.x = float(x)
             hyp.pose.pose.position.y = float(y)
@@ -515,6 +569,7 @@ class OakdBridge(Node):
             d3.bbox.center.position.z = float(z)
             d3.bbox.size = Vector3(x=0.6, y=0.6, z=1.8)
             out.detections.append(d3)
+        self._det_hud = hud
         if out.detections:
             self._bump('detections', len(out.detections))
             self._det_pub.publish(out)

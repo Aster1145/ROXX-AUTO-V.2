@@ -334,7 +334,13 @@ class MavlinkBridge(Node):
         if name == 'arm':
             self._arm(True)
         elif name == 'disarm':
-            self._arm(False)
+            self._arm(False, force=bool(cmd.get('force', False)))
+        elif name == 'kill':
+            # ROXX GCS emergency KILL: force-disarm (magic 21196) +
+            # MAV_CMD_DO_FLIGHTTERMINATION — cuts all ESC outputs.
+            self._kill()
+        elif name == 'hold':
+            self._set_mode('LOITER')
         elif name == 'takeoff':
             self._takeoff(float(cmd.get('altitude', 1.5)))
         elif name == 'mode':
@@ -387,12 +393,26 @@ class MavlinkBridge(Node):
                 self.get_logger().warning(f'MAVLink tx failed: {exc}')
                 return False
 
-    def _arm(self, arm: bool):
+    def _arm(self, arm: bool, force: bool = False):
+        # param2 = 21196 forces disarm past interlocks (ArduPilot convention)
         ok = self._send(self._master.mav.command_long_send,
                         self._target_sys, self._target_component,
                         mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM,
-                        0, 1.0 if arm else 0.0, 0, 0, 0, 0, 0, 0)
-        self.get_logger().info(f'{"arm" if arm else "disarm"} -> {ok}')
+                        0, 1.0 if arm else 0.0,
+                        21196.0 if (force and not arm) else 0.0,
+                        0, 0, 0, 0, 0)
+        self.get_logger().info(f'{"arm" if arm else "disarm"}'
+                               f'{" (force)" if force and not arm else ""}'
+                               f' -> {ok}')
+
+    def _kill(self):
+        """Emergency kill: force-disarm + flight termination (ESC outputs cut)."""
+        self._arm(False, force=True)
+        ok = self._send(self._master.mav.command_long_send,
+                        self._target_sys, self._target_component,
+                        mavutil.mavlink.MAV_CMD_DO_FLIGHTTERMINATION,
+                        0, 1.0, 0, 0, 0, 0, 0, 0)
+        self.get_logger().error(f'EMERGENCY KILL sent (flight_termination={ok})')
 
     def _set_mode(self, mode_name: str):
         mode_id = COPTER_MODES.get(mode_name.upper())
