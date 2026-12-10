@@ -104,7 +104,7 @@ mission_manager:
     auto_start: true            # contest/demo: begin the full loop immediately
     takeoff_alt: 1.5
     takeoff_timeout: 25.0
-    mission_timeout: 600.0
+    mission_timeout: 1500.0     # s; NIDAR hard limit 30 min -> RTL at 25 min
     inspect_distance: 2.2
     inspect_approach: 1.2
     inspect_hold: 5.0
@@ -132,10 +132,10 @@ gcs_telemetry_relay:
 # --------------------------------------------------- static TF geometry
 static_tf:
   ros__parameters:
-    laser_xyz: [0.12, 0.0, 0.06]
+    laser_xyz: [0.0, 0.0, 0.122]
     laser_rpy: [0.0, 0.0, 0.0]
-    oakd_xyz: [0.10, 0.0, 0.045]
-    oakd_rpy: [0.0, 0.0, 0.0]
+    oakd_xyz: [0.062, 0.0, 0.055]
+    oakd_rpy: [0.0, -0.2618, 0.0]   # -15 deg pitch (matches Drone V.6 mount)
 
 # ------------------------------------------------- simulation harness (SITL only)
 sim_maze_harness:

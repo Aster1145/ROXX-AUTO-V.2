@@ -18,15 +18,17 @@ from launch_ros.actions import Node
 def generate_launch_description():
     args = [
         DeclareLaunchArgument('use_sim_time', default_value='false'),
-        # base_link -> laser_frame (2D LiDAR)
-        DeclareLaunchArgument('laser_x', default_value='0.12'),
+        # base_link -> laser_frame (RPLIDAR A1 on the top LiDAR deck, Z=+122 mm)
+        DeclareLaunchArgument('laser_x', default_value='0.0'),
         DeclareLaunchArgument('laser_y', default_value='0.0'),
-        DeclareLaunchArgument('laser_z', default_value='0.06'),
+        DeclareLaunchArgument('laser_z', default_value='0.122'),
         DeclareLaunchArgument('laser_yaw', default_value='0.0'),
-        # base_link -> oakd_frame (OAK-D Lite, FLU)
-        DeclareLaunchArgument('oakd_x', default_value='0.10'),
+        # base_link -> oakd_frame (OAK-D Lite nose mount, FLU;
+        # 15 deg down tilt per NIDAR Drone V.6 CAD spec)
+        DeclareLaunchArgument('oakd_x', default_value='0.062'),
         DeclareLaunchArgument('oakd_y', default_value='0.0'),
-        DeclareLaunchArgument('oakd_z', default_value='0.045'),
+        DeclareLaunchArgument('oakd_z', default_value='0.055'),
+        DeclareLaunchArgument('oakd_pitch', default_value='-0.2618'),
         DeclareLaunchArgument('oakd_yaw', default_value='0.0'),
     ]
 
@@ -46,7 +48,8 @@ def generate_launch_description():
             '--x', LaunchConfiguration('oakd_x'),
             '--y', LaunchConfiguration('oakd_y'),
             '--z', LaunchConfiguration('oakd_z'),
-            '--roll', '0.0', '--pitch', '0.0', '--yaw', LaunchConfiguration('oakd_yaw'),
+            '--roll', '0.0', '--pitch', LaunchConfiguration('oakd_pitch'),
+            '--yaw', LaunchConfiguration('oakd_yaw'),
             '--frame-id', 'base_link', '--child-frame-id', 'oakd_frame',
         ],
     )

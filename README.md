@@ -24,13 +24,60 @@ it, and run a full mission with one command.
 
 | Component | Role |
 |---|---|
+| **Airframe: NIDAR Drone V.6** | 260 mm True-X carbon frame, 4× Ø132 mm prop-ducts, 4-tier stack (see below) |
 | **Radxa Dragon Q6A** (Qualcomm QCS6490) | Companion computer running this ROS 2 workspace (WLAN `192.168.0.10`) |
 | **Zerodrag Strix H7** (ArduPilot/Copter) | Flight controller — UART `/dev/ttyHS1` @ **921600** baud |
+| **55 A 4-in-1 ESC** | Speed controller on the 30.5 × 30.5 mm center stack |
+| **T-Motor Velox V2207 V3 1750 KV** ×4 | Propulsion, 5S–6S capable (flown on 6S), 5-inch tri-blades in ducts |
+| **6S1P Li-ion battery** | Samsung INR21700-50S class pack — 25.2 V max / 22.2 V nominal / 18.0 V cutoff |
 | **OAK-D Lite** (DepthAI, USB 3.1) | Stereo depth + IMU (200 Hz) + onboard Spatial-YOLO; MJPEG video |
 | **Holybro H-Flow** (DroneCAN/UART) | Optical flow + downward ToF (0.08–30 m) + 6-axis IMU — EKF flow+ToF fallback (§8a) |
-| **2D LiDAR** | Horizontal laser for `slam_toolbox` 2D mapping (any driver publishing `/scan`) |
+| **Slamtec RPLIDAR A1** | 360° 2D laser on the top deck (damped) → `slam_toolbox` mapping via `sllidar_ros2` |
 | **ROXX GCS** (desktop) | Ground control station on the TP-Link Archer C6 LAN (5 GHz offline AP) |
 | **TP-Link Archer C6** | Offline 5 GHz Wi-Fi router (no internet) |
+
+### Airframe — NIDAR Drone V.6 (260 mm True-X)
+
+The assembly design (`Drone V.6.f3d/.step/.stl`, engineering drawings and the
+260 mm True-X CAD spec live in the team's **"NIDAR Drone"** Google Drive
+folder). Key numbers, straight from the spec:
+
+* **Frame:** 260.0 mm diagonal motor-to-motor (True-X), 3 mm 3K carbon base
+  plate (223.7 × 223.1 mm), motor centers (±91.92, ±91.92) mm, 30.5 × 30.5 mm
+  FC/ESC stack, 16 × 16 mm motor mounts. 5-inch tri-blades inside Ø132 mm
+  PETG-CF ducts with 95A TPU bumpers ("crash-proof" shrouds).
+* **4-tier stack:** Tier 1 base = power/landing gear (65 mm ground clearance,
+  shock-damped skids) · Tier 2 = avionics bay (pitot-cooled chamber with the
+  Strix H7 + Radxa Q6A + NVMe, "radax box") · Tier 3 = middle battery deck
+  (Z = +41 mm) + nose-mounted OAK-D Lite · Tier 4 = top LiDAR deck
+  (Z = +116 mm) on 4× silicone damper balls.
+* **Power train:** T-Motor **Velox V2207 V3 1750 KV** (5S–6S) on the
+  **55 A 4-in-1 ESC**, **6S1P** Li-ion pack (25.2 / 22.2 / 18.0 V,
+  5000 mAh ≈ 111 Wh class), 12 V buck for the compute/sensor rail.
+  AUW ≈ 1.05 kg with the pack; ~4:1 thrust-to-weight on 6S (hover ≈ 26 %
+  throttle); expected mapping endurance **27–30 min**.
+* **Sensor mounts** (`base_link` = plate center, FLU; these are the defaults
+  in `static_tf` and both config files):
+
+  | Sensor | x [m] | y [m] | z [m] | tilt |
+  |---|---|---|---|---|
+  | RPLIDAR A1 (`laser_frame`) | 0 | 0 | +0.122 | level, on dampers |
+  | OAK-D Lite (`oakd_frame`) | +0.062 | 0 | +0.055 | 15° nose-down |
+  | H-Flow (ToF/flow, belly) | 0 | −0.026 | −0.03 | lens straight down |
+
+  The 65 mm landing gear + 3 mm plate puts the H-Flow lens ≈ 68 mm above the
+  pad — below its 80 mm ToF minimum on the ground (reading is invalid until
+  liftoff, by design).
+* **Competition envelope (NIDAR 2026, MeitY / Drone Federation of India):**
+  15 × 15 m maze, six 2 × 2 m rooms (1 survivor each), corridors ≥ 1 m,
+  ceiling **2.438 m** (8 ft) → cruise at 1.5 m, hard cap 2.2 m;
+  launch pad 0.61 × 0.61 m; **30 min mission limit** (mission_manager RTLs at
+  25 min for a 5-min reserve); strictly autonomous; E-Stop = `kill` (§13).
+* **As-built deviations from the CAD BOM** (CAD was drafted with earlier
+  choices; the assembly mounts are identical): Strix H7 (not Kakute H7),
+  55 A 4-in-1 ESC (not Tekko32 50 A), Velox V2207 V3 1750 KV (not 1800 KV),
+  Holybro **H-Flow** replaces the underside PMW3901 flow sensor (same belly
+  mount; H-Flow adds ToF + IMU — see §8a).
 
 ## 2. Architecture
 
@@ -194,8 +241,10 @@ SITL_ARGS="--console" ./run_mission.sh sitl          # no MAVProxy map window
 Runs on the Radxa Dragon Q6A. **Propellers off for bench tests.**
 
 ```bash
-# optional: start your 2D LiDAR driver in its own window
-LIDAR_CMD="ros2 launch sllidar_ros2 sllidar_a1_launch.py" ./run_mission.sh hw
+# LiDAR driver starts automatically (RPLIDAR A1 via sllidar_ros2).
+# Serial device defaults to /dev/ttyUSB0 — override with LIDAR_PORT=... or
+# supply your own LIDAR_CMD (anything publishing /scan).
+LIDAR_PORT=/dev/ttyUSB0 ./run_mission.sh hw
 ```
 
 * Flight controller: `/dev/ttyHS1` @ **921600** (`hardware.yaml`)
@@ -336,10 +385,13 @@ VISO_TYPE=1  VISO_DELAY_MS=50  VISO_POS_M_NSE=0.15
 AHRS_EKF_TYPE=3  COMPASS_ENABLE=0  GPS_TYPE=0
 ```
 
-**Mounting:** belly of the airframe, lens pointing straight down, the case
-arrow aligned with body **X (forward)**; soft/vibration-isolated mount; keep
-clear of prop-wash and >8 cm from the ground at landing. `FLOW_POS_Z` = the
-sensor's Z distance from the CoG.
+**Mounting (NIDAR Drone V.6 belly bay):** underside of the base plate at
+(0, −26, −3) mm in plate coordinates (the belly flow-sensor slot), lens
+pointing straight down, case arrow = body forward. On Drone V.6 the H-Flow
+replaces the originally specced PMW3901 at this mount. The 65 mm landing gear
+keeps the lens > 8 cm from the ground the moment the drone lifts — the H-Flow
+ToF minimum. `FLOW_POS_Z` ≈ 0.05 m (measure on the built frame). Keep clear
+of prop-wash.
 
 **What this workspace does with it:**
 
