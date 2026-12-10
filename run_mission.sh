@@ -169,15 +169,17 @@ echo "  windows ......... $(tmux list-windows -t "$SESSION" -F '#{window_name}' 
 echo "  run log ......... ${RUN_LOG}"
 echo
 if [[ "$MODE" == "sitl" ]]; then
-    echo "  ROXX GCS MAVLink ... udp:127.0.0.1:14550   (ArduPilot SITL)"
-    echo "  ROXX GCS telemetry . udp:127.0.0.1:15000   (JSON: pose / map / survivors S1-S6)"
-    echo "  MJPEG video ........ http://${HOST_IP}:8080"
+    echo "  ROXX GCS MAVLink ... udp:127.0.0.1:14550   (ArduPilot SITL, native GCS backend)"
+    echo "  ROXX GCS bridge ..... ws://127.0.0.1:8765    (WebSocket telemetry + commands)"
+    echo "  ROXX GCS telemetry . udp:127.0.0.1:15000   (legacy JSON: pose / map / survivors S1-S6)"
+    echo "  MJPEG video ........ http://${HOST_IP}:8080/stream?topic=/oak/annotated"
     echo
     echo "  Mission flow: IDLE -> ARM_TAKEOFF -> EXPLORE -> INSPECT -> ASTAR_RTL -> LAND"
     echo "  The mission auto-starts in sitl (mission_manager.auto_start=true)."
 else
-    echo "  ROXX GCS telemetry . udp://<GCS_IP>:15000  (drone WLAN IP: 192.168.0.10)"
-    echo "  MJPEG video ........ http://192.168.0.10:8080"
+    echo "  ROXX GCS bridge ..... ws://192.168.0.10:8765 (WebSocket telemetry + commands)"
+    echo "  ROXX GCS telemetry . udp://<GCS_IP>:15000  (legacy JSON; drone WLAN IP: 192.168.0.10)"
+    echo "  MJPEG video ........ http://192.168.0.10:8080/stream?topic=/oak/annotated"
     echo
     echo "  PROPS OFF for bench tests. Mission starts on /mission/start (std_msgs/Bool true)."
 fi
