@@ -1,0 +1,31 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>airmouse_fc_bridge</name>
+  <version>1.0.0</version>
+  <description>
+    Flight-controller bridge for the AirMouse drone: pymavlink 2 link to the
+    Zerodrag Strix H7 (ArduPilot) over serial UART in hardware mode or UDP in
+    SITL mode (GUIDED mode, SET_POSITION_TARGET_LOCAL_NED setpoints,
+    VISION_POSITION_ESTIMATE forwarding, arming/takeoff commands) and a ROXX
+    GCS telemetry relay (occupancy map, survivors S1-S6, drone pose).
+  </description>
+  <maintainer email="team@roxx-airvehicles.example">Team Roxx Air Vehicles</maintainer>
+  <license>Proprietary</license>
+
+  <depend>rclpy</depend>
+  <depend>std_msgs</depend>
+  <depend>std_srvs</depend>
+  <depend>geometry_msgs</depend>
+  <depend>nav_msgs</depend>
+  <depend>sensor_msgs</depend>
+
+  <exec_depend>python3-numpy</exec_depend>
+  <exec_depend>python3-pymavlink</exec_depend>
+
+  <test_depend>python3-pytest</test_depend>
+
+  <export>
+    <build_type>ament_python</build_type>
+  </export>
+</package>

@@ -1,0 +1,34 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>airmouse_bringup</name>
+  <version>1.0.0</version>
+  <description>
+    Bringup for the AirMouse autonomous indoor search-and-mapping drone
+    (NIDAR / Team Roxx Air Vehicles): master mission launch, static TFs,
+    hardware/SITL configuration and tuned 2D SLAM parameters.
+  </description>
+  <maintainer email="team@roxx-airvehicles.example">Team Roxx Air Vehicles</maintainer>
+  <license>Proprietary</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+
+  <!-- Launch-time dependencies -->
+  <exec_depend>airmouse_perception</exec_depend>
+  <exec_depend>airmouse_navigation</exec_depend>
+  <exec_depend>airmouse_fc_bridge</exec_depend>
+  <exec_depend>airmouse_sim</exec_depend>
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>launch</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
+  <exec_depend>tf2_ros</exec_depend>
+  <exec_depend>slam_toolbox</exec_depend>
+  <exec_depend>nav_msgs</exec_depend>
+  <exec_depend>sensor_msgs</exec_depend>
+  <exec_depend>geometry_msgs</exec_depend>
+  <exec_depend>std_msgs</exec_depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>
