@@ -1,0 +1,33 @@
+# --- ROS 2 / colcon workspace artifacts ---
+build/
+install/
+log/
+*.bag
+*.db3
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# --- Editors / OS ---
+.vscode/
+.idea/
+*.swp
+.DS_Store
+
+# --- Mission runtime artifacts ---
+*.tum
+*.log
+!models/*.md
+
+# --- ML model artifacts (keep only the placeholder .blob tracked) ---
+models/*.onnx
+models/*.bin
+models/*.xml
+models/*.blob
+!models/soldier_yolov8n.blob
+
+# --- tmux / misc ---
+*.session

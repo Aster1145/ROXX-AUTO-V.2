@@ -1,1 +1,354 @@
-# ROXX-AUTO-V.2
+# AirMouse — Autonomous Indoor Search-and-Mapping Drone
+
+**NIDAR — Team Roxx Air Vehicles**
+
+`airmouse_ws` is a complete ROS 2 workspace for **AirMouse**, an autonomous
+indoor search-and-mapping drone built to find and report survivor targets
+(`S1`–`S6`) inside a **15 m × 15 m wooden-partition maze**. It maps unknown
+indoor space with 2D SLAM, explores it with Wavefront Frontier Detection +
+A\*, inspects every detected survivor, and returns home with an A\* path —
+streaming telemetry, the live map, detections and MJPEG video to the
+**ROXX GCS** ground control station over a 5 GHz offline Wi-Fi link.
+
+This repository **is** the ROS 2 workspace (`airmouse_ws`): clone it, build
+it, and run a full mission with one command.
+
+```bash
+./run_mission.sh sitl     # full firmware+software simulation — no drone needed
+./run_mission.sh hw       # live flight on the real airframe
+```
+
+---
+
+## 1. Hardware stack
+
+| Component | Role |
+|---|---|
+| **Radxa Dragon Q6A** (Qualcomm QCS6490) | Companion computer running this ROS 2 workspace (WLAN `192.168.0.10`) |
+| **Zerodrag Strix H7** (ArduPilot/Copter) | Flight controller — UART `/dev/ttyHS1` @ **921600** baud |
+| **OAK-D Lite** (DepthAI, USB 3.1) | Stereo depth + IMU (200 Hz) + onboard Spatial-YOLO; MJPEG video |
+| **2D LiDAR** | Horizontal laser for `slam_toolbox` 2D mapping (any driver publishing `/scan`) |
+| **ROXX GCS** (desktop) | Ground control station on the TP-Link Archer C6 LAN (5 GHz offline AP) |
+| **TP-Link Archer C6** | Offline 5 GHz Wi-Fi router (no internet) |
+
+## 2. Architecture
+
+```
+                       ┌────────────────────────────────────────────────────┐
+                       │          Radxa Dragon Q6A  (ROS 2 / this ws)       │
+  OAK-D Lite ──USB3.1──▶ oakd_bridge_node ──┬── /oakd/rgb/image_raw ──┐     │
+  (stereo+IMU+YOLO)     │  (DepthAI, MJPEG) ├── /oakd/imu              │     │
+                        │                    └── /detections (3D)      │     │
+  2D LiDAR ────────────▶ (driver) ── /scan                             │     │
+                        │                                              ▼     │
+                        │  basalt_wrapper_node ── /vio/odom ──▶ wfd_astar_   │
+                        │   (Basalt VIO, 6-DoF)  └── /vio/vision_estimate    │
+                        │                              planner (WFD + A*)    │
+                        │  slam_toolbox  ◀── /scan + odom ── /map ──▶  │    │
+                        │                                              ▼    │
+                        │                             path_follower_node     │
+                        │                            (pure pursuit, /cmd_vel)│
+                        │  mission_manager  (IDLE→ARM_TAKEOFF→EXPLORE→       │
+                        │   INSPECT→ASTAR_RTL→LAND)  ── /fc/cmd ──▶  │      │
+                        │                                              ▼    │
+                        │  mavlink_bridge_node ◀══ UART 921600 ══ Zerodrag  │
+                        │   SET_POSITION_TARGET_LOCAL_NED / arm / takeoff    │
+                        │   VISION_POSITION_ESTIMATE (Basalt → ArduPilot EKF3│
+                        │  gcs_telemetry_relay ── UDP JSON ──┐               │
+                        └────────────────────────────────────┼───────────────┘
+                                                             │ Wi-Fi 5 GHz
+                       ┌─────────────────────────────────────▼───────────────┐
+                       │  ROXX GCS:  MAVLink udp:…:14550 · telemetry :15000  │
+                       │            MJPEG http://…:8080 · map/survivors S1-S6│
+                       └─────────────────────────────────────────────────────┘
+```
+
+**One stack, two modes.** The node graph is identical in `hw` and `sitl`;
+only the transports and sensor back-ends change (see §4):
+
+* **`hw`** — real UART, real OAK-D pipeline, real LiDAR, Basalt VIO.
+* **`sitl`** — ArduPilot SITL (`sim_vehicle.py -v ArduCopter`) flies the real
+  ArduPilot firmware, while `airmouse_sim` plays the world: a seeded
+  15 m × 15 m wooden-partition maze with hidden survivors `S1`–`S6`,
+  raycast `/scan`, mock VIO odometry (with drift) and mock Spatial-YOLO
+  detections. ROXX GCS connects to SITL at `udp:127.0.0.1:14550`.
+
+## 3. Repository layout
+
+```
+airmouse_ws/                      ← this repository (the ROS 2 workspace)
+├── README.md
+├── run_mission.sh                # single-command launcher: ./run_mission.sh hw|sitl
+├── models/
+│   ├── README.md                 # model expectations + conversion guide
+│   ├── prepare_model.sh          # install / validate / convert soldier_yolov8n.blob
+│   └── soldier_yolov8n.blob      # PLACEHOLDER (runs camera-only until replaced)
+└── src/
+    ├── airmouse_bringup/         # launch + configs (ament_cmake)
+    │   ├── config/
+    │   │   ├── hardware.yaml     # UART /dev/ttyHS1@921600, OAK-D, LiDAR, 15x15 m
+    │   │   ├── sitl.yaml         # SITL UDP ports (14550 GCS / 14551 bridge), maze seed
+    │   │   └── slam_toolbox.yaml # lightweight 2D SLAM for the 15x15 m maze
+    │   └── launch/
+    │       ├── mission.launch.py # master launch: mode:=hw | mode:=sitl
+    │       └── static_tf.launch.py
+    ├── airmouse_perception/      # ament_python
+    │   └── airmouse_perception/
+    │       ├── oakd_bridge_node.py     # DepthAI: stereo+IMU+Spatial-YOLO+MJPEG :8080
+    │       └── basalt_wrapper_node.py  # 6-DoF /vio/odom + MAVLink VISION_POSITION_ESTIMATE
+    ├── airmouse_navigation/      # ament_python
+    │   └── airmouse_navigation/
+    │       ├── wfd_astar_planner.py    # WFD + cv2.dilate(0.45 m) + A* + smoothing
+    │       ├── path_follower_node.py   # pure pursuit → velocity & yaw-rate setpoints
+    │       └── mission_manager.py      # IDLE→ARM_TAKEOFF→EXPLORE→INSPECT→ASTAR_RTL→LAND
+    ├── airmouse_fc_bridge/       # ament_python
+    │   └── airmouse_fc_bridge/
+    │       ├── mavlink_bridge_node.py  # pymavlink 2: serial(hw)/UDP(sitl), GUIDED,
+    │       │                           #   SET_POSITION_TARGET_LOCAL_NED, vision fwd
+    │       └── gcs_telemetry_relay.py  # /map + /survivors(S1-S6) + pose → ROXX GCS
+    └── airmouse_sim/             # ament_python
+        └── airmouse_sim/
+            └── sim_maze_harness.py     # 15x15 m maze GT, raycast /scan, mock VIO+YOLO
+```
+
+## 4. Install
+
+Tested with **ROS 2 Humble** (Ubuntu 22.04) on x86-64 dev machines and on the
+Radxa Dragon Q6A (Ubuntu 20.04/22.04 images with ROS 2). `jazzy` also works.
+
+```bash
+# ROS 2 (skip if already installed): https://docs.ros.org/en/humble/Installation.html
+sudo apt update
+sudo apt install -y \
+  ros-${ROS_DISTRO}-slam-toolbox \
+  ros-${ROS_DISTRO}-tf2-ros ros-${ROS_DISTRO}-vision-msgs \
+  python3-colcon-common-extensions python3-rosdep \
+  python3-opencv python3-numpy tmux
+
+# Python deps (pymavlink for the FC bridge, depthai for the OAK-D Lite)
+pip3 install pymavlink depthai
+
+# ArduPilot SITL (sitl mode only)
+git clone https://github.com/ArduPilot/ardupilot.git && cd ardupilot
+Tools/environment_install/install-prereqs-ubuntu.sh -y
+source ~/.profile
+# put Tools/autotest on PATH so `sim_vehicle.py` is found:
+echo 'export PATH=$PATH:'"$(pwd)"'/Tools/autotest' >> ~/.bashrc
+```
+
+ROS packages: `python3-pymavlink` (apt) also satisfies the bridge if you
+prefer distro packages.
+
+## 5. Build
+
+```bash
+cd airmouse_ws               # the clone of this repository
+./run_mission.sh sitl --build   # builds with colcon on first run automatically
+# or explicitly:
+colcon build --symlink-install --base-paths src
+source install/setup.bash
+```
+
+## 6. Run a mission
+
+### 6.1 Full simulation — `./run_mission.sh sitl`
+
+No flight hardware required. Everything runs in a `tmux` session
+**`airmouse`**:
+
+| window | content |
+|---|---|
+| `sitl` | `sim_vehicle.py -v ArduCopter --console --map` + MAVProxy fan-out |
+| `mission` | `ros2 launch airmouse_bringup mission.launch.py mode:=sitl` |
+| `shell` | workspace shell |
+
+MAVProxy UDP fan-out (set up automatically):
+
+| port | consumer |
+|---|---|
+| **14550** | **ROXX GCS** (MAVLink) |
+| 14551 | `mavlink_bridge` (`udpin`) — commands, telemetry, vision forwarding |
+| 14552 | `basalt_wrapper` vision link (`udpin`) — direct `VISION_POSITION_ESTIMATE` |
+| 14553 | `sim_maze_harness` (`udpin`) — ground-truth pose for the mimic world |
+
+ROXX GCS connections in `sitl`:
+
+* **MAVLink** — `udp:127.0.0.1:14550`
+* **Telemetry / map / survivors S1–S6** — `udp:127.0.0.1:15000` (JSON datagrams)
+* **MJPEG video** — `http://localhost:8080` (synthetic top-down camera view)
+
+The mission **auto-starts** (`mission_manager.auto_start: true`) and walks the
+full loop: takeoff → explore the maze → inspect survivors `S1`–`S6` as the
+mock YOLO sees them → A\* return-to-launch → land.
+
+Useful variations:
+
+```bash
+SITL_ARGS="--console" ./run_mission.sh sitl          # no MAVProxy map window
+./run_mission.sh sitl --fresh                        # kill an old session first
+```
+
+### 6.2 Live flight — `./run_mission.sh hw`
+
+Runs on the Radxa Dragon Q6A. **Propellers off for bench tests.**
+
+```bash
+# optional: start your 2D LiDAR driver in its own window
+LIDAR_CMD="ros2 launch sllidar_ros2 sllidar_a1_launch.py" ./run_mission.sh hw
+```
+
+* Flight controller: `/dev/ttyHS1` @ **921600** (`hardware.yaml`)
+* OAK-D Lite: full DepthAI pipeline (stereo + IMU + Spatial-YOLO), MJPEG on
+  `http://192.168.0.10:8080`
+* Basalt VIO: install the `basalt` binary + calibration JSON and point
+  `basalt_wrapper.basalt_executable` / `basalt_config` at them (or run
+  `basalt_ros` externally and set `input_odom_topic`). Without Basalt the
+  wrapper logs **DEGRADED** and integrates IMU — fine for bench tests, not
+  for flight.
+* ROXX GCS telemetry: `udp://<GCS_IP>:15000` (set `gcs_telemetry_relay.gcs_host`,
+  default `192.168.0.20`).
+* The mission starts on `ros2 topic pub --once /mission/start std_msgs/Bool "data: true"`
+  (`auto_start: false` in `hardware.yaml`).
+
+ROXX GCS MAVLink on hardware: run `mavlink-router` (or `mavproxy.py`) on the
+Q6A to fan the UART out to the GCS, e.g. `mavlink-routerd` with:
+
+```ini
+[UartEndpoint uart]
+Type = Serial
+Device = /dev/ttyHS1
+Baud = 921600
+
+[UdpEndpoint gcs]
+Mode = Eavesdropping
+Address = 192.168.0.20
+Port = 14550
+```
+
+## 7. The autonomy loop
+
+| Stage | Component | Detail |
+|---|---|---|
+| VIO | `basalt_wrapper_node` | 6-DoF `/vio/odom` + `VISION_POSITION_ESTIMATE` → ArduPilot EKF3 |
+| 2D SLAM | `slam_toolbox` | `/scan` + odom → `/map` (`config/slam_toolbox.yaml`, 0.05 m cells) |
+| Frontiers | `wfd_astar_planner` | Wavefront Frontier Detection, clusters ≥ 6 cells |
+| Safety | `wfd_astar_planner` | `cv2.dilate` circular inflation **0.45 m** around all walls |
+| Planning | `wfd_astar_planner` | A\* (octile) to best frontier (`gain = size/(1+dist)`) + LOS smoothing |
+| Control | `path_follower_node` | Pure pursuit → body-frame velocity + yaw-rate (`/cmd_vel`) |
+| Setpoints | `mavlink_bridge_node` | `SET_POSITION_TARGET_LOCAL_NED` @ 20 Hz (GUIDED mode) |
+| Mission | `mission_manager` | `IDLE → ARM_TAKEOFF → EXPLORE → INSPECT → ASTAR_RTL → LAND` |
+
+**INSPECT**: on a fresh Spatial-YOLO hit the drone points the camera at the
+victim, approaches to 2.2 m, hovers 5 s, records the survivor (`S1`–`S6` on
+`/survivors`) and resumes exploring. **ASTAR_RTL** plans an A\* path *through
+the maze* back home instead of ArduPilot RTL (which would fly into walls
+indoors).
+
+## 8. ROXX GCS data protocol (UDP port 15000)
+
+JSON datagrams, two types (see `gcs_telemetry_relay.py`):
+
+```jsonc
+{"type": "telemetry", "t": 1733800000.0,
+ "pose": {"x": 1.2, "y": -3.4, "z": 1.5, "yaw": 1.57},
+ "mission_state": {"state": "EXPLORE", "armed": true, "survivors_found": 2},
+ "survivors": [{"id": "S1", "found": true, "position": [2.1, 4.3, 0.0], "stamp": 1733799990.2}],
+ "detections": [{"label": "S3", "score": 0.91, "x": 1.0, "y": 0.2, "z": -1.2}],
+ "fc": {"connected": true, "armed": true, "mode": "GUIDED"}}
+
+{"type": "map", "width": 340, "height": 340, "resolution": 0.05,
+ "origin": {"x": -8.5, "y": -8.5, "yaw": 0.0},
+ "encoding": "zlib+base64|int8", "data": "eJxjYAAAAQMAfA=="}
+```
+
+Map cells are `int8`: `-1` unknown, `0` free, `100` occupied
+(`row-major, y*width + x`).
+
+## 9. Key ROS interfaces
+
+| Topic / service | Type | Notes |
+|---|---|---|
+| `/scan` | `sensor_msgs/LaserScan` | 2D LiDAR (frame `laser_frame`) |
+| `/vio/odom`, `/vio/vision_estimate` | `nav_msgs/Odometry` | VIO (ENU, `odom`→`base_link`) |
+| `/detections` | `vision_msgs/Detection3DArray` | Spatial-YOLO, frame `oakd_frame` (FLU) |
+| `/map` | `nav_msgs/OccupancyGrid` | from `slam_toolbox` |
+| `/planned_path`, `/goal`, `/frontiers` | `Path`, `PoseStamped`, `MarkerArray` | planner outputs |
+| `/cmd_vel` | `geometry_msgs/Twist` | body-frame velocity + yaw rate |
+| `/fc/cmd` | `std_msgs/String` | JSON commands: `arm`, `disarm`, `takeoff`, `mode`, `land`, `rtl`, `yaw`, `goto` |
+| `/fc/arm`, `/fc/disarm` | `std_srvs/Trigger` | arming services |
+| `/mission/state`, `/survivors` | `std_msgs/String` | JSON state + `S1`–`S6` list |
+| `/mission/start` | `std_msgs/Bool` | manual mission start (hw) |
+| `/planner/goal` | `geometry_msgs/PoseStamped` | set home goal (ASTAR_RTL) |
+| `/follower/enable` | `std_msgs/Bool` | engage/disengage pure pursuit |
+
+## 10. Spatial-YOLO model
+
+`models/soldier_yolov8n.blob` is a **placeholder** so the whole stack runs
+with zero downloads. With the placeholder, `oakd_bridge_node.py` runs the
+OAK-D pipeline camera-only (stereo + IMU + MJPEG) and logs a warning. Install
+a real YOLOv8n blob to enable onboard detections:
+
+```bash
+./models/prepare_model.sh /path/to/soldier_yolov8n.blob   # or --from-onnx
+./models/prepare_model.sh --check
+```
+
+Full conversion walkthrough (blobconverter, OpenVINO 2021.4, 6 SHAVEs):
+see [`models/README.md`](models/README.md).
+
+## 11. Configuration reference
+
+Everything lives in `src/airmouse_bringup/config/`:
+
+* **`hardware.yaml`** — UART device/baud, OAK-D rates & model, GCS IP, mission
+  timings, planner/follower tuning, static TF geometry.
+* **`sitl.yaml`** — SITL UDP port map, maze seed (`sim_maze_harness.maze_seed`,
+  deterministic), mock-sensor noise levels, auto-start.
+* **`slam_toolbox.yaml`** — 2D SLAM tuned for the 15 m × 15 m maze
+  (0.05 m cells, 12 m max range, 0.2 m min travel).
+
+The static transforms (`base_link`→`laser_frame`, `base_link`→`oakd_frame`)
+are in `static_tf.launch.py` — edit the XYZ there for your airframe.
+
+## 12. Testing without hardware
+
+```bash
+# pure-algorithm sanity (no ROS needed): maze, raycast, WFD, A*, ENU<->NED
+# unit-level entry points live next to the code, e.g.:
+python3 -c "from airmouse_sim.sim_maze_harness import generate_maze; print(generate_maze(42, 15.0)[:3])"
+
+# the sim world can run standalone (no SITL) with cmd_vel integration:
+ros2 run airmouse_sim sim_maze_harness --ros-args -p pose_source:=cmd_vel \
+  -p mode:=sitl --params-file install/airmouse_bringup/share/airmouse_bringup/config/sitl.yaml
+```
+
+## 13. Safety notes
+
+* **Props off** for all bench runs. `run_mission.sh hw` commands real arming
+  once `/mission/start` is received (and `auto_start` is false on hardware
+  for exactly this reason).
+* Indoor flight: no GPS. The ArduPilot EKF must be in **non-GPS** nav
+  (`EK3_SRC1_POSXY = 6 (External Nav)`, `EK3_SRC1_VELXY = 6`,
+  `EK3_SRC1_POSZ = 6` or rangefinder, `EK3_SRC1_YAW = 6 (GPS) / 1` with
+  vision yaw). Set `AHRS_EKF_TYPE = 3`, `GPS_TYPE = 0`, `ARMING_CHECK` on.
+* Vision input: `VISO_TYPE = 1` is **not** used; we send
+  `VISION_POSITION_ESTIMATE` directly (enable `EK3_SRC1_POSXY = 6`).
+* Always test `sitl` mode before every flight iteration.
+
+## 14. Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| `sim_vehicle.py not found` | add ArduPilot `Tools/autotest` to `PATH` (§4) |
+| `/fc/connected` false | check `serial_port`/baud, udev perms (`dialout` group), cable |
+| no `/map` | is the LiDAR driver publishing `/scan`? `ros2 topic hz /scan` |
+| no detections on hw | run `./models/prepare_model.sh --check`; see `models/README.md` |
+| MJPEG 404/port busy | another process owns `:8080`; change `oakd_bridge.mjpeg_port` |
+| drone drifts in SITL | normal — mock VIO has intentional drift; tune `odom_drift_per_s` |
+| `depthai` import error | `pip3 install depthai`; node degrades to sim-relay instead of crashing |
+| tmux session exists | `./run_mission.sh … --fresh` or `tmux kill-session -t airmouse` |
+
+---
+
+*NIDAR — Team Roxx Air Vehicles. Built for autonomous indoor search and
+rescue mapping contests. Fly safe.*

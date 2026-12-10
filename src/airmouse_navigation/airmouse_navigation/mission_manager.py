@@ -1,0 +1,429 @@
+#!/usr/bin/env python3
+"""Mission state machine for the AirMouse search-and-mapping drone.
+
+Implements the full autonomous mission loop for NIDAR / Team Roxx Air Vehicles:
+
+    IDLE -> ARM_TAKEOFF -> EXPLORE -> INSPECT -> ASTAR_RTL -> LAND
+
+* **IDLE** — waits for ``/mission/start`` (``std_msgs/Bool``) or auto-starts
+  (``auto_start``: true in sitl contest mode). Records the home pose.
+* **ARM_TAKEOFF** — GUIDED mode + arm + takeoff to ``takeoff_alt`` via the
+  MAVLink bridge command interface (``/fc/cmd`` JSON).
+* **EXPLORE** — enables the WFD+A* frontier planner and the pure-pursuit
+  follower. Monitors Spatial-YOLO ``/detections`` for survivor targets; on a
+  new victim hit it switches to INSPECT. Ends on planner
+  ``/planner/exploration_complete`` or ``mission_timeout``.
+* **INSPECT** — breaks off to visually confirm a victim: points the camera at
+  the estimated target, slowly approaches to ``inspect_distance``, hovers
+  ``inspect_hold`` seconds, records the survivor (``S1``–``S6`` on
+  ``/survivors`` for ROXX GCS), then resumes EXPLORE.
+* **ASTAR_RTL** — instead of ArduPilot RTL (dangerous indoors), plans an A*
+  path home through the maze (``/planner/goal`` = home) and follows it.
+* **LAND** — guided landing; on disarmed/low altitude the mission is DONE.
+
+Survivor world positions are estimated from the drone pose + the detection
+bearing/range in ``oakd_frame`` (FLU) at detection time.
+"""
+
+import json
+import math
+import time
+from enum import Enum
+
+import rclpy
+from rclpy.node import Node
+from geometry_msgs.msg import PoseStamped
+from nav_msgs.msg import Odometry
+from std_msgs.msg import Bool, String
+from vision_msgs.msg import Detection3DArray
+
+
+class State(Enum):
+    IDLE = 'IDLE'
+    ARM_TAKEOFF = 'ARM_TAKEOFF'
+    EXPLORE = 'EXPLORE'
+    INSPECT = 'INSPECT'
+    ASTAR_RTL = 'ASTAR_RTL'
+    LAND = 'LAND'
+    DONE = 'DONE'
+
+
+class InspectPhase(Enum):
+    POINT = 'POINT'
+    APPROACH = 'APPROACH'
+    HOLD = 'HOLD'
+    FINISH = 'FINISH'
+
+
+def wrap_angle(a: float) -> float:
+    return math.atan2(math.sin(a), math.cos(a))
+
+
+def detection_label(det) -> str:
+    for res in det.results:
+        hyp = res.hypothesis
+        if hasattr(hyp, 'class_id'):
+            return str(hyp.class_id)
+    return ''
+
+
+class MissionManager(Node):
+
+    def __init__(self):
+        super().__init__('mission_manager')
+
+        self.declare_parameter('mode', 'sitl')
+        self.declare_parameter('auto_start', True)
+        self.declare_parameter('takeoff_alt', 1.5)
+        self.declare_parameter('takeoff_timeout', 25.0)
+        self.declare_parameter('mission_timeout', 600.0)
+        self.declare_parameter('inspect_distance', 2.2)
+        self.declare_parameter('inspect_approach', 1.2)
+        self.declare_parameter('inspect_hold', 5.0)
+        self.declare_parameter('survivor_ids', ['S1', 'S2', 'S3', 'S4', 'S5', 'S6'])
+        self.declare_parameter('victim_labels',
+                               ['survivor', 'soldier', 'person'])
+        self.declare_parameter('detection_topic', '/detections')
+        self.declare_parameter('pose_topic', '/vio/odom')
+        self.declare_parameter('cmd_topic', '/fc/cmd')
+        self.declare_parameter('state_topic', '/mission/state')
+        self.declare_parameter('survivors_topic', '/survivors')
+
+        g = lambda n: self.get_parameter(n).value  # noqa: E731
+        self._mode = str(g('mode')).lower()
+        self._auto_start = bool(g('auto_start'))
+        self._takeoff_alt = float(g('takeoff_alt'))
+        self._takeoff_timeout = float(g('takeoff_timeout'))
+        self._mission_timeout = float(g('mission_timeout'))
+        self._inspect_dist = float(g('inspect_distance'))
+        self._inspect_step = float(g('inspect_approach'))
+        self._inspect_hold = float(g('inspect_hold'))
+        self._survivor_ids = [str(s) for s in g('survivor_ids')]
+        self._victim_labels = {s.lower() for s in g('victim_labels')}
+        # include the concrete S1..S6 ids as valid detection labels
+        self._victim_labels |= {s.lower() for s in self._survivor_ids}
+
+        # ---- I/O -----------------------------------------------------------
+        self._cmd_pub = self.create_publisher(String, str(g('cmd_topic')), 10)
+        self._state_pub = self.create_publisher(String, str(g('state_topic')), 10)
+        self._surv_pub = self.create_publisher(String, str(g('survivors_topic')), 10)
+        self._follower_pub = self.create_publisher(Bool, '/follower/enable', 10)
+        self._planner_goal_pub = self.create_publisher(PoseStamped,
+                                                       '/planner/goal', 10)
+
+        self.create_subscription(Bool, '/mission/start', self._on_start, 10)
+        self.create_subscription(Detection3DArray, str(g('detection_topic')),
+                                 self._on_detections, 10)
+        self.create_subscription(Odometry, str(g('pose_topic')), self._on_pose, 10)
+        self.create_subscription(Bool, '/planner/exploration_complete',
+                                 self._on_exploration_complete, 10)
+        self.create_subscription(Bool, '/planner/goal_reached',
+                                 self._on_goal_reached, 10)
+        self.create_subscription(String, '/fc/heartbeat',
+                                 self._on_fc_heartbeat, 10)
+
+        # ---- mission state -------------------------------------------------
+        self._state = State.IDLE
+        self._state_t = time.monotonic()
+        self._mission_t0 = None
+        self._pose = None               # (x, y, z, yaw)
+        self._home = None               # (x, y, z)
+        self._fc = {'armed': False, 'mode': '', 'connected': False}
+        self._exploration_complete = False
+        self._rtl_goal_reached = False
+        self._survivors = {}            # id -> dict(position, found, stamp)
+        self._next_id_idx = 0
+        self._det_candidates = []       # [(world_pos, label, stamp)]
+
+        # INSPECT working state
+        self._inspect = None            # dict(id, target_xy, phase, t, yaw0)
+
+        self.create_timer(0.2, self._tick)          # 5 Hz FSM
+        self.create_timer(1.0, self._publish_state)
+        self._set_state(State.IDLE)
+        self.get_logger().info(
+            f'mission manager up (mode={self._mode}, auto_start={self._auto_start})')
+
+    # --------------------------------------------------------------- helpers
+    def _set_state(self, state: State):
+        if state != self._state:
+            self.get_logger().info(f'MISSION: {self._state.value} -> {state.value}')
+        self._state = state
+        self._state_t = time.monotonic()
+        self._publish_state()
+
+    def _publish_state(self):
+        msg = String()
+        msg.data = json.dumps({
+            'state': self._state.value,
+            'mode': self._mode,
+            'armed': self._fc['armed'],
+            'fc_mode': self._fc['mode'],
+            'home': list(self._home) if self._home else None,
+            'survivors_found': sum(1 for s in self._survivors.values()
+                                   if s['found']),
+        })
+        self._state_pub.publish(msg)
+
+        surv = String()
+        surv.data = json.dumps({
+            'survivors': [
+                {'id': sid, 'found': s['found'],
+                 'position': s['position'], 'stamp': s['stamp']}
+                for sid, s in sorted(self._survivors.items())]
+        })
+        self._surv_pub.publish(surv)
+
+    def _send_cmd(self, payload: dict):
+        msg = String()
+        msg.data = json.dumps(payload)
+        self._cmd_pub.publish(msg)
+
+    def _enable_follower(self, on: bool):
+        self._follower_pub.publish(Bool(data=on))
+
+    def _on_start(self, msg: Bool):
+        if msg.data and self._state == State.IDLE:
+            self.get_logger().info('mission start requested (/mission/start)')
+            self._set_state(State.ARM_TAKEOFF)
+
+    def _on_fc_heartbeat(self, msg: String):
+        try:
+            hb = json.loads(msg.data)
+        except (ValueError, TypeError):
+            return
+        self._fc['armed'] = bool(hb.get('armed', False))
+        self._fc['mode'] = str(hb.get('mode', ''))
+        self._fc['connected'] = bool(hb.get('connected', True))
+
+    def _on_pose(self, msg: Odometry):
+        q = msg.pose.pose.orientation
+        yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y),
+                         1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+        self._pose = (msg.pose.pose.position.x, msg.pose.pose.position.y,
+                      msg.pose.pose.position.z, yaw)
+
+    def _on_exploration_complete(self, msg: Bool):
+        self._exploration_complete = bool(msg.data)
+
+    def _on_goal_reached(self, msg: Bool):
+        self._rtl_goal_reached = bool(msg.data)
+
+    # ------------------------------------------------------------ detections
+    def _on_detections(self, msg: Detection3DArray):
+        if self._pose is None:
+            return
+        px, py, pz, yaw = self._pose
+        now = time.monotonic()
+        for det in msg.detections:
+            label = detection_label(det)
+            if label.lower() not in self._victim_labels:
+                continue
+            if not det.results:
+                continue
+            # center in oakd_frame (FLU): x forward, y left
+            cx = det.results[0].pose.pose.position.x
+            cy = det.results[0].pose.pose.position.y
+            dist = math.hypot(cx, cy)
+            if dist > 8.0:
+                continue
+            bearing = math.atan2(cy, cx)
+            wx = px + dist * math.cos(yaw + bearing)
+            wy = py + dist * math.sin(yaw + bearing)
+            self._det_candidates.append(((wx, wy), label, now))
+        # keep the candidate list short and fresh
+        self._det_candidates = [c for c in self._det_candidates
+                                if now - c[2] < 5.0][-8:]
+
+    def _allocate_survivor_id(self, label: str, pos) -> str:
+        # a label like 'S3' keeps its identity; generic labels get S1..S6
+        if label.upper() in {s.upper() for s in self._survivor_ids} \
+                and label.upper() not in self._survivors:
+            sid = label.upper()
+        else:
+            used = set(self._survivors)
+            sid = None
+            for cand in self._survivor_ids:
+                if cand not in used:
+                    sid = cand
+                    break
+            if sid is None:
+                sid = f'S?{len(self._survivors) + 1}'
+        self._survivors[sid] = {'position': [round(pos[0], 2), round(pos[1], 2), 0.0],
+                                'found': False, 'stamp': time.time()}
+        return sid
+
+    # ------------------------------------------------------------------- FSM
+    def _tick(self):
+        now = time.monotonic()
+        st = self._state
+
+        if st == State.IDLE:
+            if self._auto_start and self._pose is not None:
+                self.get_logger().info('auto-starting mission')
+                self._set_state(State.ARM_TAKEOFF)
+
+        elif st == State.ARM_TAKEOFF:
+            if now - self._state_t < 1.0:
+                return
+            if self._home is None:
+                if self._pose is None:
+                    return
+                self._home = (self._pose[0], self._pose[1], self._pose[2])
+                self._send_cmd({'command': 'mode', 'mode': 'GUIDED'})
+                self._send_cmd({'command': 'arm'})
+                self._send_cmd({'command': 'takeoff',
+                                'altitude': self._takeoff_alt})
+                self.get_logger().info(
+                    f'takeoff to {self._takeoff_alt} m (home={self._home})')
+            if self._pose is not None and \
+                    self._pose[2] - self._home[2] >= 0.85 * self._takeoff_alt:
+                self._enable_follower(True)
+                self._set_state(State.EXPLORE)
+            elif now - self._state_t > self._takeoff_timeout:
+                self.get_logger().error('takeoff timeout — aborting to LAND')
+                self._set_state(State.LAND)
+
+        elif st == State.EXPLORE:
+            if self._mission_t0 is None:
+                self._mission_t0 = now
+            # survivor detected? -> inspect the nearest fresh candidate
+            if self._det_candidates and self._pose is not None:
+                px, py, _, _ = self._pose
+                cand = min(self._det_candidates,
+                           key=lambda c: math.hypot(c[0][0] - px,
+                                                    c[0][1] - py))
+                known = any(math.hypot(cand[0][0] - s['position'][0],
+                                       cand[0][1] - s['position'][1]) < 1.5
+                            for s in self._survivors.values())
+                if not known:
+                    sid = self._allocate_survivor_id(cand[1], cand[0])
+                    self._inspect = {'id': sid, 'target': cand[0],
+                                     'phase': InspectPhase.POINT, 't': now}
+                    self._det_candidates.clear()
+                    self._enable_follower(False)
+                    self._set_state(State.INSPECT)
+                    return
+            if self._exploration_complete:
+                self.get_logger().info('exploration complete — A* return-to-launch')
+                self._enable_follower(False)
+                self._set_state(State.ASTAR_RTL)
+            elif self._mission_t0 is not None and \
+                    now - self._mission_t0 > self._mission_timeout:
+                self.get_logger().warning('mission timeout — A* return-to-launch')
+                self._enable_follower(False)
+                self._set_state(State.ASTAR_RTL)
+
+        elif st == State.INSPECT:
+            self._tick_inspect(now)
+
+        elif st == State.ASTAR_RTL:
+            # keep the home goal published until the planner reports arrival
+            if self._home is not None and not self._rtl_goal_reached:
+                goal = PoseStamped()
+                goal.header.stamp = self.get_clock().now().to_msg()
+                goal.header.frame_id = 'map'
+                goal.pose.position.x = self._home[0]
+                goal.pose.position.y = self._home[1]
+                goal.pose.orientation.w = 1.0
+                self._planner_goal_pub.publish(goal)
+            if now - self._state_t < 0.5:
+                self._enable_follower(True)
+            if self._rtl_goal_reached:
+                self.get_logger().info('home reached — landing')
+                self._enable_follower(False)
+                self._set_state(State.LAND)
+            elif now - self._state_t > 180.0:
+                self.get_logger().warning('RTL timeout — landing in place')
+                self._enable_follower(False)
+                self._set_state(State.LAND)
+
+        elif st == State.LAND:
+            if now - self._state_t < 0.5:
+                self._send_cmd({'command': 'land'})
+            if self._pose is not None and self._home is not None and \
+                    (not self._fc['armed'] or
+                     self._pose[2] - self._home[2] < 0.25):
+                self.get_logger().info('landed — mission complete')
+                found = [sid for sid, s in self._survivors.items() if s['found']]
+                self.get_logger().info(f'survivors confirmed: {found}')
+                self._set_state(State.DONE)
+            elif now - self._state_t > 45.0:
+                self.get_logger().error('land timeout — forcing DONE')
+                self._send_cmd({'command': 'disarm'})
+                self._set_state(State.DONE)
+
+        elif st == State.DONE:
+            pass
+
+    # ------------------------------------------------------------ INSPECT
+    def _tick_inspect(self, now: float):
+        ins = self._inspect
+        if ins is None or self._pose is None:
+            self._set_state(State.EXPLORE)
+            return
+        px, py, _, yaw = self._pose
+        tx, ty = ins['target']
+        dist = math.hypot(tx - px, ty - py)
+        bearing = math.atan2(ty - py, tx - px)
+        yaw_err = wrap_angle(bearing - yaw)
+
+        if ins['phase'] == InspectPhase.POINT:
+            # rotate towards the victim at the current position
+            self._send_cmd({'command': 'yaw', 'yaw': bearing})
+            if abs(yaw_err) < 0.15 or now - ins['t'] > 6.0:
+                ins['phase'] = InspectPhase.APPROACH
+                ins['t'] = now
+                self.get_logger().info(
+                    f"INSPECT {ins['id']}: approaching ({dist:.1f} m)")
+
+        elif ins['phase'] == InspectPhase.APPROACH:
+            if dist > self._inspect_dist:
+                # step forward toward the standoff distance
+                step = min(self._inspect_step, dist - self._inspect_dist)
+                gx = px + step * math.cos(bearing)
+                gy = py + step * math.sin(bearing)
+                self._send_cmd({'command': 'goto', 'x': gx, 'y': gy,
+                                'z': self._home[2] + self._takeoff_alt
+                                if self._home else self._takeoff_alt,
+                                'yaw': bearing})
+            if dist <= self._inspect_dist + 0.25 or now - ins['t'] > 15.0:
+                ins['phase'] = InspectPhase.HOLD
+                ins['t'] = now
+                self.get_logger().info(f"INSPECT {ins['id']}: holding "
+                                       f"{self._inspect_hold}s for confirmation")
+
+        elif ins['phase'] == InspectPhase.HOLD:
+            self._send_cmd({'command': 'goto', 'x': px, 'y': py,
+                            'z': self._pose[2], 'yaw': bearing})
+            if now - ins['t'] >= self._inspect_hold:
+                self._survivors[ins['id']]['found'] = True
+                self._survivors[ins['id']]['stamp'] = time.time()
+                self._publish_state()
+                self.get_logger().info(
+                    f"SURVIVOR CONFIRMED: {ins['id']} at "
+                    f"{self._survivors[ins['id']]['position']}")
+                ins['phase'] = InspectPhase.FINISH
+                ins['t'] = now
+
+        elif ins['phase'] == InspectPhase.FINISH:
+            self._inspect = None
+            self._enable_follower(True)
+            self._set_state(State.EXPLORE)
+
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = MissionManager()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()

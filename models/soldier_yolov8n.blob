@@ -1,0 +1,21 @@
+AIRMOUSE MODEL PLACEHOLDER - NOT A REAL DEPTHAI BLOB
+=====================================================
+
+This file is a PLACEHOLDER for the Spatial-YOLO model used by
+airmouse_perception/oakd_bridge_node.py ("soldier_yolov8n.blob").
+
+Because this file does not start with the DepthAI blob magic bytes ("ADAT"),
+oakd_bridge_node.py detects it at startup and runs the OAK-D Lite pipeline in
+CAMERA-ONLY mode: stereo depth + IMU + MJPEG stream on :8080, with the
+SpatialDetectionNetwork stage disabled and a clear warning in the log.
+
+To enable onboard Spatial-YOLO detections, replace this file with a real
+compiled blob (see models/README.md for the full conversion walkthrough, or
+run:  ./models/prepare_model.sh /path/to/your/soldier_yolov8n.blob).
+
+Expected model:
+  - YOLOv8n, input 416x416, classes: survivor / soldier
+  - compiled with blobconverter (OpenVINO 2021.4, 6 SHAVE cores)
+  - output name/layout per models/README.md
+
+DO NOT commit a real .blob to git (it is in .gitignore once replaced).

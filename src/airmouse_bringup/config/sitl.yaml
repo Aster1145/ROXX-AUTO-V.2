@@ -1,0 +1,162 @@
+# =============================================================================
+# AirMouse — full firmware + software simulation configuration (mode:=sitl)
+# ArduPilot SITL (ArduCopter) + simulated 15 m x 15 m wooden-partition maze
+# with hidden survivor targets S1-S6. No flight hardware required.
+#
+# ArduPilot SITL UDP ports (run_mission.sh / sim_vehicle.py MAVProxy fan-out):
+#   14550 -> ROXX GCS (MAVLink)
+#   14551 -> mavlink_bridge      (udpin, commands + telemetry + vision forward)
+#   14552 -> basalt_wrapper      (udpin, direct VISION_POSITION_ESTIMATE link)
+#   14553 -> sim_maze_harness    (udpin, ground-truth pose for the mimic world)
+# =============================================================================
+
+/**:
+  ros__parameters:
+    use_sim_time: false         # wall clock keeps GCS video/telemetry simple
+
+# ------------------------------------------------------------- MAVLink bridge
+mavlink_bridge:
+  ros__parameters:
+    connection: "udpin:0.0.0.0:14551"
+    baud: 0
+    source_system: 255
+    target_system: 0
+    heartbeat_rate: 1.0
+    setpoint_rate: 20.0
+    vision_rate: 30.0
+    cmd_timeout: 0.6
+    publish_fc_odom: true
+    odom_frame: "odom"
+    base_frame: "base_link"
+    base_mode_flag: 0
+
+# ------------------------------------------------------- perception / VIO
+oakd_bridge:
+  ros__parameters:
+    mode: "sitl"                # sim relay: serves MJPEG, forwards /sim/detections
+    model_path: "models/soldier_yolov8n.blob"
+    model_confidence: 0.55
+    model_iou: 0.45
+    labels: ["survivor"]
+    rgb_width: 640
+    rgb_height: 400
+    rgb_fps: 20
+    imu_rate: 200
+    mjpeg_port: 8080
+    mjpeg_fps: 15
+    depth_publish: false
+    depth_fps: 5
+
+basalt_wrapper:
+  ros__parameters:
+    mode: "sitl"                # consumes the harness mock VIO stream
+    imu_topic: "/oakd/imu"
+    image_topic: "/oakd/rgb/image_raw"
+    input_odom_topic: "/sim/vio/odom"
+    basalt_executable: "basalt"
+    basalt_config: ""
+    basalt_args: []
+    basalt_result: "/tmp/airmouse_basalt_result.tum"
+    imu_sink: ""
+    odom_frame: "odom"
+    base_frame: "base_link"
+    publish_tf: true
+    vision_rate: 30.0
+    mavlink_endpoint: "udpin:0.0.0.0:14552"   # direct VISION_POSITION_ESTIMATE link
+    fallback_integrate_imu: true
+    fallback_z_hold: 1.5
+
+# ------------------------------------------------------------ navigation
+wfd_astar_planner:
+  ros__parameters:
+    map_topic: "/map"
+    pose_topic: "/vio/odom"
+    replan_period: 1.0
+    robot_radius_buffer: 0.45
+    min_frontier_size: 6
+    goal_policy: "gain"
+    waypoint_spacing: 0.4
+    goal_reached_radius: 0.5
+    frontier_blacklist_time: 30.0
+    map_frame: "map"
+
+path_follower:
+  ros__parameters:
+    path_topic: "/planned_path"
+    odom_topic: "/vio/odom"
+    cmd_vel_topic: "/cmd_vel"
+    enable_topic: "/follower/enable"
+    lookahead: 0.7
+    lookahead_time: 1.2
+    v_max: 0.7
+    v_min: 0.15
+    a_lat: 0.8
+    yaw_rate_max: 1.2
+    kp_yaw: 1.8
+    goal_tolerance: 0.35
+    slow_radius: 1.2
+    rate: 20.0
+
+# -------------------------------------------------------------- mission FSM
+mission_manager:
+  ros__parameters:
+    mode: "sitl"
+    auto_start: true            # contest/demo: begin the full loop immediately
+    takeoff_alt: 1.5
+    takeoff_timeout: 25.0
+    mission_timeout: 600.0
+    inspect_distance: 2.2
+    inspect_approach: 1.2
+    inspect_hold: 5.0
+    survivor_ids: ["S1", "S2", "S3", "S4", "S5", "S6"]
+    victim_labels: ["survivor", "soldier", "person", "S1", "S2", "S3", "S4", "S5", "S6"]
+    detection_topic: "/detections"
+    pose_topic: "/vio/odom"
+    cmd_topic: "/fc/cmd"
+    state_topic: "/mission/state"
+    survivors_topic: "/survivors"
+
+# ------------------------------------------------------------- GCS relay
+gcs_telemetry_relay:
+  ros__parameters:
+    gcs_host: "127.0.0.1"
+    gcs_port: 15000
+    telemetry_rate: 5.0
+    map_rate: 0.5
+    map_frame: "map"
+
+# --------------------------------------------------- static TF geometry
+static_tf:
+  ros__parameters:
+    laser_xyz: [0.12, 0.0, 0.06]
+    laser_rpy: [0.0, 0.0, 0.0]
+    oakd_xyz: [0.10, 0.0, 0.045]
+    oakd_rpy: [0.0, 0.0, 0.0]
+
+# ------------------------------------------------- simulation harness (SITL only)
+sim_maze_harness:
+  ros__parameters:
+    mode: "sitl"
+    maze_seed: 42               # deterministic maze + survivor placement
+    arena_size_m: 15.0
+    wall_thickness_m: 0.12
+    num_survivors: 6
+    survivor_ids: ["S1", "S2", "S3", "S4", "S5", "S6"]
+    scan_topic: "/scan"
+    scan_rays: 720
+    scan_rate: 10.0
+    max_range: 12.0
+    range_noise_std: 0.012
+    odom_topic: "/sim/vio/odom"
+    odom_rate: 30.0
+    odom_noise_pos: 0.01
+    odom_drift_per_s: 0.0015
+    detections_topic: "/sim/detections"
+    detection_rate: 5.0
+    detection_range: 6.0
+    camera_hfov: 1.22173        # rad (~70 deg, OAK-D Lite RGB)
+    image_topic: "/oakd/rgb/image_raw"
+    image_rate: 10.0
+    mavlink_url: "udpin:0.0.0.0:14553"
+    pose_source: "mavlink"      # "mavlink" (SITL truth) or "cmd_vel" (standalone)
+    standalone_rate: 50.0

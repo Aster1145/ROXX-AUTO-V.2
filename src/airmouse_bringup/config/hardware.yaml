@@ -1,0 +1,136 @@
+# =============================================================================
+# AirMouse — hardware configuration (mode:=hw)
+# Radxa Dragon Q6A (Qualcomm QCS6490) + Zerodrag Strix H7 (ArduPilot) +
+# OAK-D Lite (USB 3.1) + 2D LiDAR + ROXX GCS over 5 GHz offline Wi-Fi.
+# Arena: 15 m x 15 m indoor wooden-partition maze.
+# =============================================================================
+
+/**:
+  ros__parameters:
+    use_sim_time: false
+
+# ------------------------------------------------------------- MAVLink bridge
+# Zerodrag Strix H7 (ArduPilot) on the Q6A UART at 921600 baud.
+mavlink_bridge:
+  ros__parameters:
+    connection: "/dev/ttyHS1"
+    baud: 921600
+    source_system: 255
+    target_system: 0            # 0 = auto-detect from HEARTBEAT
+    heartbeat_rate: 1.0
+    setpoint_rate: 20.0         # SET_POSITION_TARGET_LOCAL_NED rate (Hz)
+    vision_rate: 30.0           # VISION_POSITION_ESTIMATE forward rate (Hz)
+    cmd_timeout: 0.6            # s without commands before zero-velocity hold
+    publish_fc_odom: true
+    odom_frame: "odom"
+    base_frame: "base_link"
+    base_mode_flag: 0
+
+# ------------------------------------------------------- perception / VIO
+oakd_bridge:
+  ros__parameters:
+    mode: "hw"
+    model_path: "models/soldier_yolov8n.blob"   # relative to workspace root
+    model_confidence: 0.55
+    model_iou: 0.45
+    labels: ["survivor"]
+    rgb_width: 640
+    rgb_height: 400
+    rgb_fps: 20
+    imu_rate: 200               # Hz (BNO086 accel + gyro)
+    mjpeg_port: 8080
+    mjpeg_fps: 15
+    depth_publish: true
+    depth_fps: 5
+
+basalt_wrapper:
+  ros__parameters:
+    mode: "hw"
+    imu_topic: "/oakd/imu"
+    image_topic: "/oakd/rgb/image_raw"
+    input_odom_topic: ""        # set to e.g. "/basalt/odom" when running basalt_ros externally
+    basalt_executable: "basalt"
+    basalt_config: ""           # path to camera+IMU calibration JSON for Basalt
+    basalt_args: []
+    basalt_result: "/tmp/airmouse_basalt_result.tum"
+    imu_sink: ""                # optional FIFO/file fed to Basalt live mode
+    odom_frame: "odom"
+    base_frame: "base_link"
+    publish_tf: true
+    vision_rate: 30.0
+    mavlink_endpoint: ""        # "" -> VISION_POSITION_ESTIMATE forwarded by mavlink_bridge
+                                # (the single UART link is owned by mavlink_bridge)
+    # fallback dead-reckoning integrator (only when Basalt binary is unavailable)
+    fallback_integrate_imu: true
+    fallback_z_hold: 1.5
+
+# --------------------------------------------------------------- SLAM input
+# 2D LiDAR driver is launched separately (see run_mission.sh LIDAR_CMD);
+# it must publish sensor_msgs/LaserScan on /scan (frame: laser_frame).
+
+# ------------------------------------------------------------ navigation
+wfd_astar_planner:
+  ros__parameters:
+    map_topic: "/map"
+    pose_topic: "/vio/odom"
+    replan_period: 1.0
+    robot_radius_buffer: 0.45   # m obstacle inflation (cv2.dilate) around walls
+    min_frontier_size: 6        # cells; smaller clusters are ignored
+    goal_policy: "gain"         # "gain" = size/(1+dist), "nearest"
+    waypoint_spacing: 0.4       # m between path waypoints after smoothing
+    goal_reached_radius: 0.5
+    frontier_blacklist_time: 30.0
+    map_frame: "map"
+
+path_follower:
+  ros__parameters:
+    path_topic: "/planned_path"
+    odom_topic: "/vio/odom"
+    cmd_vel_topic: "/cmd_vel"
+    enable_topic: "/follower/enable"
+    lookahead: 0.7              # m pure-pursuit lookahead
+    lookahead_time: 1.2         # s (lookahead scales with speed)
+    v_max: 0.7                  # m/s indoor exploration speed
+    v_min: 0.15
+    a_lat: 0.8                  # m/s^2 lateral acceleration limit (curvature)
+    yaw_rate_max: 1.2           # rad/s
+    kp_yaw: 1.8
+    goal_tolerance: 0.35
+    slow_radius: 1.2
+    rate: 20.0
+
+# -------------------------------------------------------------- mission FSM
+mission_manager:
+  ros__parameters:
+    mode: "hw"
+    auto_start: false           # hw: start on /mission/start (std_msgs/Bool true)
+    takeoff_alt: 1.5            # m above home
+    takeoff_timeout: 25.0
+    mission_timeout: 900.0      # s max exploration before forced ASTAR_RTL
+    inspect_distance: 2.2       # m standoff for survivor inspection
+    inspect_approach: 1.2       # m approach step during INSPECT
+    inspect_hold: 5.0           # s hover to visually confirm survivor
+    survivor_ids: ["S1", "S2", "S3", "S4", "S5", "S6"]
+    victim_labels: ["survivor", "soldier", "person", "S1", "S2", "S3", "S4", "S5", "S6"]
+    detection_topic: "/detections"
+    pose_topic: "/vio/odom"
+    cmd_topic: "/fc/cmd"
+    state_topic: "/mission/state"
+    survivors_topic: "/survivors"
+
+# ------------------------------------------------------------- GCS relay
+gcs_telemetry_relay:
+  ros__parameters:
+    gcs_host: "192.168.0.20"    # ROXX GCS laptop on the TP-Link Archer C6 LAN
+    gcs_port: 15000
+    telemetry_rate: 5.0         # Hz pose / survivors / mission state
+    map_rate: 0.5               # Hz occupancy grid (zlib+base64 JSON datagrams)
+    map_frame: "map"
+
+# --------------------------------------------------- static TF geometry
+static_tf:
+  ros__parameters:
+    laser_xyz: [0.12, 0.0, 0.06]
+    laser_rpy: [0.0, 0.0, 0.0]
+    oakd_xyz: [0.10, 0.0, 0.045]
+    oakd_rpy: [0.0, 0.0, 0.0]
