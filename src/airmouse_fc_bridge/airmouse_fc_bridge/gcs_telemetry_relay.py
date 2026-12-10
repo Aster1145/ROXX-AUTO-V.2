@@ -49,7 +49,7 @@ import numpy as np
 import rclpy
 from rclpy.node import Node
 from nav_msgs.msg import OccupancyGrid, Odometry
-from sensor_msgs.msg import BatteryState, Imu
+from sensor_msgs.msg import BatteryState, Imu, Range
 from std_msgs.msg import String
 from vision_msgs.msg import Detection3DArray
 
@@ -91,6 +91,11 @@ class GcsTelemetryRelay(Node):
         self.declare_parameter('statustext_topic', '/fc/statustext')
         self.declare_parameter('oakd_status_topic', '/oakd/status')
         self.declare_parameter('vio_status_topic', '/vio/status')
+        self.declare_parameter('flow_topic', '/fc/optical_flow')
+        self.declare_parameter('rangefinder_topic', '/fc/rangefinder')
+        # NIDAR 1 m x 1 m reference grid (arena spans [ox, ox+15) x [oy, oy+15))
+        self.declare_parameter('grid_origin_x', -7.5)
+        self.declare_parameter('grid_origin_y', -7.5)
 
         # camera model for 2D-box projection of spatial detections
         self.declare_parameter('image_width', 640)
@@ -128,6 +133,11 @@ class GcsTelemetryRelay(Node):
         self._vio_active = False
         self._last_vio_t = 0.0
         self._last_local_z = None
+        self._flow = None            # Holybro H-Flow optical flow sample
+        self._tof_range = None       # downward ToF range [m]
+        self._grid_origin = (float(g('grid_origin_x')), float(g('grid_origin_y')))
+        self._tag_notices = []       # (t, "SURVIVOR S3 TAGGED - GRID G7")
+        self._seen_found = set()
 
         # ---- UDP socket (legacy) -------------------------------------------
         self._sock = None
@@ -168,6 +178,10 @@ class GcsTelemetryRelay(Node):
                                  self._on_oakd_status, 10)
         self.create_subscription(String, str(g('vio_status_topic')),
                                  self._on_vio_status, 10)
+        self.create_subscription(String, str(g('flow_topic')),
+                                 self._on_optical_flow, 10)
+        self.create_subscription(Range, str(g('rangefinder_topic')),
+                                 self._on_rangefinder, 10)
 
         self._gcs_cmd_pub = self.create_publisher(String, '/fc/cmd', 10)
 
@@ -190,7 +204,46 @@ class GcsTelemetryRelay(Node):
         self._last_vio_t = time.monotonic()
 
     def _on_survivors(self, msg: String):
-        self._survivors = msg.data
+        self._survivors = self._annotate_survivors(msg.data)
+
+    _GRID_COLS = 'ABCDEFGHIJKLMNO'
+
+    def _annotate_survivors(self, raw: str) -> str:
+        """Attach 1 m x 1 m grid references to each survivor.
+
+        NIDAR 2027 scoring item 1 (240 pts) requires each survivor location
+        to be marked with the correct grid reference on the 1 m x 1 m
+        reference grid. The ``gridRef`` field plus a ``statusText`` notice
+        make the tag visible on the ROXX GCS without GCS-side changes.
+        """
+        try:
+            data = json.loads(raw)
+        except (ValueError, TypeError):
+            return raw
+        items = data.get('survivors') if isinstance(data, dict) else data
+        if not isinstance(items, list):
+            return raw
+        ox, oy = self._grid_origin
+        for s in items:
+            if not isinstance(s, dict):
+                continue
+            pos = s.get('position') or {}
+            try:
+                ix = int(math.floor(float(pos['x']) - ox))
+                iy = int(math.floor(float(pos['y']) - oy))
+            except (KeyError, TypeError, ValueError):
+                continue
+            if 0 <= ix < len(self._GRID_COLS) and iy >= 0:
+                s['gridRef'] = f'{self._GRID_COLS[ix]}{iy + 1}'
+            sid = str(s.get('id', '?'))
+            if s.get('found') and sid not in self._seen_found:
+                self._seen_found.add(sid)
+                self._tag_notices.append(
+                    (time.monotonic(),
+                     f'SURVIVOR {sid} TAGGED - GRID {s.get("gridRef", "?")}'))
+        if isinstance(data, dict):
+            data['survivors'] = items
+        return json.dumps(data)
 
     def _on_mission_state(self, msg: String):
         self._mission_state = msg.data
@@ -237,6 +290,16 @@ class GcsTelemetryRelay(Node):
 
     def _on_vio_status(self, msg: String):
         self._vio_active = True    # any status frame means the VIO pipeline runs
+
+    def _on_optical_flow(self, msg: String):
+        try:
+            self._flow = json.loads(msg.data)
+        except (ValueError, TypeError):
+            pass
+
+    def _on_rangefinder(self, msg: Range):
+        if math.isfinite(msg.range) and msg.range > 0.0:
+            self._tof_range = float(msg.range)
 
     # ------------------------------------------------------- GCS detections
     def _on_detections(self, msg: Detection3DArray):
@@ -358,16 +421,31 @@ class GcsTelemetryRelay(Node):
             'oakdFps': self._oakd_fps,
             'detections': self._detections,
         }
+        # Holybro H-Flow: optical flow + downward ToF (GCS FLOW_TOF fallback UI)
+        if self._flow:
+            patch['flowQuality'] = int(self._flow.get('quality', 0))
+            patch['flowVx'] = round(float(self._flow.get('flow_comp_m_x', 0.0)), 3)
+            patch['flowVy'] = round(float(self._flow.get('flow_comp_m_y', 0.0)), 3)
         if self._battery is not None:
             v, c, p = self._battery
             patch['voltage'] = round(float(v), 2)
             patch['current'] = round(float(c), 2)
             patch['percentage'] = round(float(p) * 100.0
                                         if p <= 1.0 else float(p), 1)
-        if self._last_local_z is not None and self._last_local_z > 0:
-            patch['tofRangeM'] = round(self._last_local_z, 2)
-        if self._status_text:
-            patch['statusText'] = self._status_text
+        if self._tof_range is not None:
+            patch['tofRangeM'] = round(self._tof_range, 3)      # real H-Flow ToF
+        elif self._last_local_z is not None and self._last_local_z > 0:
+            patch['tofRangeM'] = round(self._last_local_z, 2)   # altitude stand-in
+        patch['survivors'] = self._safe_json(self._survivors)
+        text = self._status_text
+        now = time.monotonic()
+        self._tag_notices = [(t, n) for t, n in self._tag_notices
+                             if now - t < 20.0]
+        if self._tag_notices:
+            notice = self._tag_notices[-1][1]
+            text = f'{text} | {notice}' if text else notice
+        if text:
+            patch['statusText'] = text
         return patch
 
     def _tx_telemetry(self):

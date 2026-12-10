@@ -76,7 +76,7 @@ class MissionManager(Node):
         self.declare_parameter('auto_start', True)
         self.declare_parameter('takeoff_alt', 1.5)
         self.declare_parameter('takeoff_timeout', 25.0)
-        self.declare_parameter('mission_timeout', 600.0)
+        self.declare_parameter('mission_timeout', 1500.0)
         self.declare_parameter('inspect_distance', 2.2)
         self.declare_parameter('inspect_approach', 1.2)
         self.declare_parameter('inspect_hold', 5.0)
