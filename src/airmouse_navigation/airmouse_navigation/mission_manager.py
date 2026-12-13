@@ -201,7 +201,8 @@ class MissionManager(Node):
                                    if s['found']),
             'home_locked': self._lock is not None,
             'home_pose': list(self._lock['home']) if self._lock else None,
-            'entry_waypoint': list(self._lock['entry']) if self._lock else None,
+            'entry_waypoint': (list(self._lock['entry'])
+                               if self._lock and self._lock['entry'] else None),
         })
         self._state_pub.publish(msg)
 
@@ -224,6 +225,11 @@ class MissionManager(Node):
 
     def _on_start(self, msg: Bool):
         if msg.data and self._state == State.IDLE:
+            if not (self._lock and self._lock.get('entry') is not None):
+                self.get_logger().warning(
+                    'START_MISSION rejected: lock the home position and set '
+                    'the entry point first (preflight workflow)')
+                return
             self.get_logger().info('mission start requested (/mission/start)')
             self._set_state(State.ARM_TAKEOFF)
 
@@ -275,25 +281,43 @@ class MissionManager(Node):
                 'preflight_home_lock rejected: H-Flow lock unhealthy '
                 '(optical flow quality / rangefinder invalid)')
             return
-        entry_forward_m = float(frame.get('entry_forward_m', 1.5))
-        entry_forward_m = min(max(entry_forward_m, 1.0), 2.0)
+        entry_raw = frame.get('entry_forward_m', None)
         takeoff_alt_m = float(frame.get('takeoff_alt_m', 1.2))
         takeoff_alt_m = min(max(takeoff_alt_m, 0.5), 2.2)
         x0, y0, _, yaw0 = self._pose
+        entry_forward_m = None
+        entry = None
+        if entry_raw is None:
+            # Stage 1: lock the home position only. The entry point is a
+            # separate step; any previously projected entry is cleared so
+            # the flow is always lock-home -> set-entry -> start.
+            pass
+        else:
+            entry_forward_m = float(entry_raw)
+            entry_forward_m = min(max(entry_forward_m, 1.0), 2.0)
+            if self._lock is not None and self._lock.get('home') is not None:
+                # Stage 2: keep the previously locked home
+                x0, y0, yaw0 = self._lock['home']
+            entry = (x0 + entry_forward_m * math.cos(yaw0),
+                     y0 + entry_forward_m * math.sin(yaw0), yaw0)
         self._lock = {
             'home': (x0, y0, yaw0),
-            'entry': (x0 + entry_forward_m * math.cos(yaw0),
-                      y0 + entry_forward_m * math.sin(yaw0), yaw0),
+            'entry': entry,
             'entry_forward_m': entry_forward_m,
             'takeoff_alt_m': takeoff_alt_m,
             't': time.monotonic(),
         }
         self._home = (x0, y0, self._pose[2])
         self._takeoff_alt = takeoff_alt_m
-        self.get_logger().info(
-            f'HOME LOCKED: P_home=({x0:.2f}, {y0:.2f}, {yaw0:.2f}) '
-            f'P_entry=({self._lock["entry"][0]:.2f}, {self._lock["entry"][1]:.2f}) '
-            f'entry {entry_forward_m} m, takeoff {takeoff_alt_m} m')
+        if entry is None:
+            self.get_logger().info(
+                f'HOME LOCKED: P_home=({x0:.2f}, {y0:.2f}, {yaw0:.2f}) '
+                f'takeoff {takeoff_alt_m} m — awaiting entry point')
+        else:
+            self.get_logger().info(
+                f'HOME LOCKED: P_home=({x0:.2f}, {y0:.2f}, {yaw0:.2f}) '
+                f'P_entry=({entry[0]:.2f}, {entry[1]:.2f}) '
+                f'entry {entry_forward_m} m, takeoff {takeoff_alt_m} m')
         self._publish_state()
 
     def _on_scan(self, msg: LaserScan):
@@ -403,7 +427,8 @@ class MissionManager(Node):
                     f'takeoff to {self._takeoff_alt} m (home={self._home})')
             if self._pose is not None and \
                     self._pose[2] - self._home[2] >= 0.85 * self._takeoff_alt:
-                if self._lock is not None:
+                if self._lock is not None and \
+                        self._lock.get('entry') is not None:
                     # hold hover at P_home; ENTER_MAZE issues the entry move
                     self._entry_move_started = False
                     self._set_state(State.ENTER_MAZE)
@@ -415,7 +440,7 @@ class MissionManager(Node):
                 self._set_state(State.LAND)
 
         elif st == State.ENTER_MAZE:
-            if self._lock is None:
+            if self._lock is None or self._lock.get('entry') is None:
                 self._enable_follower(True)
                 self._set_state(State.EXPLORE)
                 return
@@ -508,11 +533,15 @@ class MissionManager(Node):
             # Exit routing (locked home): A* to P_entry (inside the entrance),
             # then the straight exit segment P_entry -> P_home, then LAND.
             if self._lock is not None and self._rtl_phase is None:
-                self._rtl_phase = 'entry'
+                # entry phase only when an entry point was set (staged flow)
+                self._rtl_phase = ('entry'
+                                   if self._lock.get('entry') is not None
+                                   else 'exit')
                 self._rtl_goal_reached = False
             goal_xy = None
             if self._lock is not None:
-                if self._rtl_phase == 'entry':
+                if self._rtl_phase == 'entry' and \
+                        self._lock.get('entry') is not None:
                     goal_xy = self._lock['entry'][:2]
                     at_entry = self._rtl_goal_reached or (
                         self._pose is not None and

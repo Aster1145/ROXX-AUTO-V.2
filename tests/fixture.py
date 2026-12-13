@@ -184,6 +184,17 @@ def test_validate_rejects():
         mission_state='IDLE', hflow_healthy=True)
     assert ok and norm['entry_forward_m'] == 1.0, \
         'must snap entry distance to selector values'
+    # staged flow: stage 1 (home lock only, no entry)
+    ok, _, norm = validate_preflight_home_lock(
+        {'confirm_home': True}, armed=False, mission_state='IDLE',
+        hflow_healthy=True)
+    assert ok and norm['entry_forward_m'] is None, \
+        'stage-1 home lock (no entry_forward_m) must be accepted'
+    ok, _, norm = validate_preflight_home_lock(
+        {'confirm_home': True, 'entry_forward_m': None}, armed=False,
+        mission_state='IDLE', hflow_healthy=True)
+    assert ok and norm['entry_forward_m'] is None, \
+        'entry_forward_m null must mean home-lock-only'
     return True
 
 
@@ -219,6 +230,47 @@ def test_preflight_lock_math():
     m6._fc['armed'] = True
     m6._on_preflight_lock(lock_frame())
     assert m6._lock is None, 'must reject when armed'
+    return True
+
+
+def test_staged_flow():
+    """lock home -> set entry point -> start mission (per-step gating)."""
+    m = make_manager(pose=(1.0, 2.0, 0.5, 0.0))
+    # stage 1: lock the home position only
+    m._on_preflight_lock(lock_frame(entry_forward_m=None))
+    assert m._lock is not None and m._lock['entry'] is None, \
+        'stage 1 must lock home without projecting an entry'
+    sp = state_payload(m)
+    assert sp['home_locked'] is True and sp['entry_waypoint'] is None, \
+        'telemetry must show home locked, entry pending'
+    # start must be rejected until the entry point is set
+    m._on_start(_Msg(data=True))
+    assert m._state == mm.State.IDLE, \
+        'START_MISSION must be rejected before the entry point is set'
+    # stage 2: entry given later from a different pose -> keeps locked home
+    m._pose = (9.0, 9.0, 0.0, 1.0)
+    m._on_preflight_lock(lock_frame())
+    hx, hy, yaw0 = m._lock['home']
+    assert (hx, hy, yaw0) == (1.0, 2.0, 0.0), \
+        'stage 2 must keep the previously locked home'
+    ex, ey, _ = m._lock['entry']
+    assert abs(ex - 2.5) < 1e-9 and abs(ey - 2.0) < 1e-9, \
+        'entry must project from the locked home, not the current pose'
+    sp = state_payload(m)
+    assert sp['entry_waypoint'] == [2.5, 2.0, 0.0]
+    # stage 3: with lock + entry the mission may start
+    m._on_start(_Msg(data=True))
+    assert m._state == mm.State.ARM_TAKEOFF, \
+        'START_MISSION must arm after lock + entry'
+    # re-locking home (stage 1) clears the entry again
+    m2 = make_manager()
+    m2._on_preflight_lock(lock_frame())
+    m2._on_preflight_lock(lock_frame(entry_forward_m=None))
+    assert m2._lock['entry'] is None, 're-lock must clear the entry point'
+    # one-shot frame (lock + entry together) still supported
+    m3 = make_manager(pose=(1.0, 2.0, 0.5, 0.0))
+    m3._on_preflight_lock(lock_frame())
+    assert m3._lock['entry'] == (2.5, 2.0, 0.0)
     return True
 
 
@@ -277,6 +329,7 @@ def test_astar_rtl_via_entry():
 SCENARIOS = {
     'validate_rejects': test_validate_rejects,
     'preflight_lock_math': test_preflight_lock_math,
+    'staged_flow': test_staged_flow,
     'enter_maze_to_explore': test_enter_maze_to_explore,
     'astar_rtl_via_entry': test_astar_rtl_via_entry,
 }
@@ -318,9 +371,12 @@ def run_server(port: int):
                 x0, y0, yaw0 = 1.0, 2.0, 0.0   # deterministic test pose
                 e = norm['entry_forward_m']
                 ack['home_pose'] = {'x': x0, 'y': y0, 'yaw': yaw0}
-                ack['entry_waypoint'] = {
-                    'x': x0 + e * math.cos(yaw0),
-                    'y': y0 + e * math.sin(yaw0), 'yaw': yaw0}
+                if e is not None:
+                    ack['entry_waypoint'] = {
+                        'x': x0 + e * math.cos(yaw0),
+                        'y': y0 + e * math.sin(yaw0), 'yaw': yaw0}
+                else:
+                    ack['entry_waypoint'] = None   # stage 1: entry pending
                 ack['normalized'] = norm
             server.send(client, json.dumps(ack))
 

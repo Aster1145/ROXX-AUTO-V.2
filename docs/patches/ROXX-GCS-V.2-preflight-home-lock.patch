@@ -1,40 +1,44 @@
-From 1e2b82e522eb62e6f21038359e0e55db55647a4b Mon Sep 17 00:00:00 2001
+From 66a2d409d6d3ba1679a1933d564fa38e9bcd8775 Mon Sep 17 00:00:00 2001
 From: Aster1145 <191965672+Aster1145@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 02:17:01 +0000
-Subject: [PATCH] Add Preflight Home Lock & maze-entry gate (NIDAR ENTER_MAZE
- workflow)
+Subject: [PATCH] Add preflight staged start & maze-entry gate (NIDAR
+ ENTER_MAZE workflow)
 
-Preflight panel (IDLE + disarmed only, top-right of the SLAM map):
-- 'Confirm Home Position' + entry distance selector (1.0/1.5/2.0 m along
-  yaw0, takeoff 1.2 m AGL); sends {'type': 'preflight_home_lock',
-  confirm_home, entry_forward_m, takeoff_alt_m, require_hflow_lock} to
-  the companion WebSocket bridge (port 8765).
-- Live Home Lock status (UNLOCKED / LOCKED (x0, y0, yaw0)) and Holybro
-  H-Flow Lock status (optical-flow quality + rangefinder) from the
-  telemetry patch (missionState, homeLocked, homePose, entryWaypoint,
-  hflowHealthy).
-- Projected P_entry rendered on the SLAM map as an entry-gate marker
-  connected to P_home (dashed leg + perpendicular gate bar).
-- 'Start Mission' stays disabled until home_locked && hflow_healthy;
-  sends START_MISSION over the bridge.
+Three-step autonomous-start panel (IDLE + disarmed, top-right of the SLAM
+map; works in SIMULATION and LIVE flight):
+  1. Lock Home Position  -> sends {'type': 'preflight_home_lock',
+     confirm_home: true, takeoff_alt_m: 1.2, require_hflow_lock: true}
+     (no entry_forward_m = home-lock-only step); status shows
+     UNLOCKED / LOCKED (x0, y0, yaw0).
+  2. Entry Point         -> selector 1.0/1.5/2.0 m forward along yaw0,
+     'Set Entry Point' (enabled after home lock) re-sends the frame with
+     entry_forward_m; projected P_entry shown + rendered on the SLAM map
+     as an entry-gate marker connected to P_home.
+  3. Start Autonomous Flight -> enabled only after home lock + entry
+     point + H-Flow lock (optical-flow quality + rangefinder); sends
+     START_MISSION over the bridge.
 
-liveBridge: IncomingTelemetryPatch extended with the preflight fields
-(plus flowQuality/flowVx/flowVy/statusText now parsed on the WS path);
-sendPreflightHomeLock() + sendStartMission() helpers.
+SIMULATION data source runs the same staged flow locally (no drone
+attached); LIVE sends it to the companion WebSocket bridge (port 8765).
 
-Companion workspace work (mission_manager ENTER_MAZE state, relay
-validation/forwarding, tests) lives in Aster1145/ROXX-AUTO-V.2.
+liveBridge: sendPreflightHomeLock() now two-step (entry_forward_m
+optional); patch parsing for missionState / homeLocked / homePose /
+entryWaypoint / hflowHealthy (plus flowQuality/flowVx/flowVy/statusText
+on the WS path); sendStartMission().
+
+Companion workspace work (mission_manager ENTER_MAZE state, staged relay
+validation, tests) lives in Aster1145/ROXX-AUTO-V.2.
 ---
- src/App.tsx                       |  67 +++++++++++++++
- src/components/PreflightPanel.tsx | 132 ++++++++++++++++++++++++++++++
- src/components/SlamMapCanvas.tsx  |  44 ++++++++++
- src/engine/liveBridge.ts          |  47 +++++++++++
- src/types/gcs.ts                  |  10 +++
- 5 files changed, 300 insertions(+)
+ src/App.tsx                       | 117 ++++++++++++++++++++
+ src/components/PreflightPanel.tsx | 176 ++++++++++++++++++++++++++++++
+ src/components/SlamMapCanvas.tsx  |  44 ++++++++
+ src/engine/liveBridge.ts          |  52 +++++++++
+ src/types/gcs.ts                  |  10 ++
+ 5 files changed, 399 insertions(+)
  create mode 100644 src/components/PreflightPanel.tsx
 
 diff --git a/src/App.tsx b/src/App.tsx
-index 1c1190d..cbce07c 100644
+index 1c1190d..e8234ca 100644
 --- a/src/App.tsx
 +++ b/src/App.tsx
 @@ -30,6 +30,7 @@ import type {
@@ -69,25 +73,67 @@ index 1c1190d..cbce07c 100644
    const [navMapSelection, setNavMapSelection] = useState<NavMapModeSelection>('auto');
    const [simGpsActive, setSimGpsActive] = useState(false);
    const [lastKnownGlobalPose, setLastKnownGlobalPose] = useState<GlobalPose | null>(null);
-@@ -134,6 +145,30 @@ export function App() {
+@@ -134,6 +145,77 @@ export function App() {
      };
    }, []);
  
-+  const handleConfirmHome = useCallback(
++  const handleConfirmHome = useCallback(() => {
++    if (dataSource === 'SIMULATION') {
++      const t = worldRef.current?.telemetry;
++      if (!t) return;
++      setPreflight((p) => ({
++        ...p,
++        missionState: 'IDLE',
++        homeLocked: true,
++        homePose: { x: t.pose.x, y: t.pose.y, yaw: t.pose.yawRad },
++        entryWaypoint: null,
++      }));
++      showToast('SIM: home locked — now set the entry point', 'ok');
++      return;
++    }
++    const ok = bridgeClientRef.current?.sendPreflightHomeLock(undefined, 1.2, true) ?? false;
++    showToast(
++      ok
++        ? 'Home lock request sent — now set the entry point'
++        : 'Bridge not connected — home lock not sent',
++      ok ? 'ok' : 'warn',
++    );
++  }, [dataSource, showToast]);
++
++  const handleSetEntry = useCallback(
 +    (entryForwardM: number) => {
-+      const ok =
-+        bridgeClientRef.current?.sendPreflightHomeLock(entryForwardM, 1.2, true) ?? false;
++      if (dataSource === 'SIMULATION') {
++        setPreflight((p) => {
++          if (!p.homePose) return p;
++          return {
++            ...p,
++            entryWaypoint: {
++              x: p.homePose.x + entryForwardM * Math.cos(p.homePose.yaw),
++              y: p.homePose.y + entryForwardM * Math.sin(p.homePose.yaw),
++              yaw: p.homePose.yaw,
++            },
++          };
++        });
++        showToast(`SIM: entry point set ${entryForwardM.toFixed(1)} m forward — ready to start`, 'ok');
++        return;
++      }
++      const ok = bridgeClientRef.current?.sendPreflightHomeLock(entryForwardM, 1.2, true) ?? false;
 +      showToast(
 +        ok
-+          ? `Home lock request sent — entry ${entryForwardM.toFixed(1)} m forward, takeoff 1.2 m`
-+          : 'Bridge not connected — home lock not sent',
++          ? `Entry point requested — ${entryForwardM.toFixed(1)} m forward of home`
++          : 'Bridge not connected — entry point not sent',
 +        ok ? 'ok' : 'warn',
 +      );
 +    },
-+    [showToast],
++    [dataSource, showToast],
 +  );
 +
 +  const handleStartMission = useCallback(() => {
++    if (dataSource === 'SIMULATION') {
++      setPreflight((p) => ({ ...p, missionState: 'ARM_TAKEOFF' }));
++      showToast('SIM: autonomous flight started — ARM_TAKEOFF → ENTER_MAZE → EXPLORE', 'ok');
++      return;
++    }
 +    const ok = bridgeClientRef.current?.sendStartMission() ?? false;
 +    showToast(
 +      ok
@@ -95,12 +141,17 @@ index 1c1190d..cbce07c 100644
 +        : 'Bridge not connected — mission not started',
 +      ok ? 'ok' : 'warn',
 +    );
-+  }, [showToast]);
++  }, [dataSource, showToast]);
++
++  const worldRef = useRef<SimWorldState | null>(null);
++  useEffect(() => {
++    worldRef.current = activeWorld;
++  });
 +
    // Main 10Hz telemetry update loop (Simulation & Replay timer)
    useEffect(() => {
      if (dataSource === 'SIMULATION' && !simPaused) {
-@@ -302,6 +337,25 @@ export function App() {
+@@ -302,6 +384,25 @@ export function App() {
      if (patch.detections !== undefined) {
        setLiveDetections(patch.detections);
      }
@@ -126,7 +177,7 @@ index 1c1190d..cbce07c 100644
      setSimState((prev) => {
        const t = prev.telemetry;
        const nextPose = {
-@@ -1120,6 +1174,8 @@ export function App() {
+@@ -1120,6 +1221,8 @@ export function App() {
                    onSelectTarget={setSelectedTargetId}
                    onAcknowledgeTarget={handleAcknowledgeTarget}
                    onSetGuidedGoal={handleSetGuidedGoal}
@@ -135,16 +186,19 @@ index 1c1190d..cbce07c 100644
                  />
                ) : (
                  <GpsEarthMap
-@@ -1135,6 +1191,17 @@ export function App() {
+@@ -1135,6 +1238,20 @@ export function App() {
                  />
                )}
  
-+              {/* Preflight Home Lock panel (IDLE + disarmed only) */}
-+              {preflight.missionState === 'IDLE' && activeWorld.telemetry.armState !== 'ARMED' && (
++              {/* Preflight staged start (IDLE + disarmed; SIM + LIVE flight) */}
++              {dataSource !== 'REPLAY' &&
++                preflight.missionState === 'IDLE' &&
++                activeWorld.telemetry.armState !== 'ARMED' && (
 +                <div className="pointer-events-none absolute top-3 right-3 z-20">
 +                  <PreflightPanel
 +                    preflight={preflight}
 +                    onConfirmHome={handleConfirmHome}
++                    onSetEntry={handleSetEntry}
 +                    onStartMission={handleStartMission}
 +                  />
 +                </div>
@@ -155,63 +209,57 @@ index 1c1190d..cbce07c 100644
                  <VisionPanel
 diff --git a/src/components/PreflightPanel.tsx b/src/components/PreflightPanel.tsx
 new file mode 100644
-index 0000000..05bed43
+index 0000000..213a04b
 --- /dev/null
 +++ b/src/components/PreflightPanel.tsx
-@@ -0,0 +1,132 @@
+@@ -0,0 +1,176 @@
 +import React, { useState } from 'react';
-+import { CheckCircle2, Circle, Crosshair, MapPin, Play, Radio } from 'lucide-react';
++import {
++  BadgeCheck,
++  CheckCircle2,
++  Circle,
++  Crosshair,
++  Lock,
++  MapPin,
++  Play,
++  Radio,
++} from 'lucide-react';
 +import type { PreflightHomeLock } from '../types/gcs';
 +
 +const ENTRY_CHOICES = [1.0, 1.5, 2.0] as const;
 +
 +interface PreflightPanelProps {
 +  preflight: PreflightHomeLock;
-+  onConfirmHome: (entryForwardM: number) => void;
++  onConfirmHome: () => void;
++  onSetEntry: (entryForwardM: number) => void;
 +  onStartMission: () => void;
 +}
 +
 +export const PreflightPanel: React.FC<PreflightPanelProps> = ({
 +  preflight,
 +  onConfirmHome,
++  onSetEntry,
 +  onStartMission,
 +}) => {
 +  const [entryForwardM, setEntryForwardM] = useState<number>(1.5);
-+  const canStart = preflight.homeLocked && preflight.hflowHealthy;
++  const homeLocked = preflight.homeLocked;
++  const entrySet = preflight.entryWaypoint !== null;
++  const canStart = homeLocked && entrySet && preflight.hflowHealthy;
 +
 +  return (
 +    <section
 +      aria-label="Preflight Home Lock"
-+      className="pointer-events-auto w-[248px] rounded-lg border border-white/[0.1] bg-[#13151a]/92 p-2.5 shadow-xl backdrop-blur-md"
++      className="pointer-events-auto w-[252px] rounded-lg border border-white/[0.1] bg-[#13151a]/92 p-2.5 shadow-xl backdrop-blur-md"
 +    >
 +      <header className="flex items-center justify-between">
 +        <h2 className="text-[10px] font-semibold tracking-[0.14em] text-[#9ba1ab]">
-+          PREFLIGHT — HOME LOCK
++          PREFLIGHT — AUTONOMOUS START
 +        </h2>
 +        <Crosshair size={13} className="text-[#e59a6e]" />
 +      </header>
 +
-+      {/* Home lock status */}
++      {/* H-Flow lock status (needed before start) */}
 +      <div className="mt-2 flex items-center justify-between rounded-md bg-[#1a1d23] px-2 py-1.5">
-+        <span className="flex items-center gap-1.5 text-[10px] text-[#9ba1ab]">
-+          {preflight.homeLocked ? (
-+            <CheckCircle2 size={12} className="text-emerald-400" />
-+          ) : (
-+            <Circle size={12} className="text-zinc-500" />
-+          )}
-+          Home Lock
-+        </span>
-+        <span
-+          className={`font-mono text-[10px] ${preflight.homeLocked ? 'text-emerald-300' : 'text-zinc-500'}`}
-+        >
-+          {preflight.homeLocked && preflight.homePose
-+            ? `LOCKED (${preflight.homePose.x.toFixed(2)}, ${preflight.homePose.y.toFixed(2)}, ${preflight.homePose.yaw.toFixed(2)})`
-+            : 'UNLOCKED'}
-+        </span>
-+      </div>
-+
-+      {/* H-Flow lock status */}
-+      <div className="mt-1.5 flex items-center justify-between rounded-md bg-[#1a1d23] px-2 py-1.5">
 +        <span className="flex items-center gap-1.5 text-[10px] text-[#9ba1ab]">
 +          <Radio size={12} className={preflight.hflowHealthy ? 'text-emerald-400' : 'text-zinc-500'} />
 +          H-Flow Lock
@@ -225,69 +273,119 @@ index 0000000..05bed43
 +        </span>
 +      </div>
 +
-+      {/* Entry distance selector */}
-+      <div className="mt-2">
-+        <div className="flex items-center justify-between text-[9.5px] text-[#9ba1ab]">
-+          <span>Maze entry distance (forward, yaw₀)</span>
-+          <span className="font-mono text-[#e8eaed]">takeoff 1.2 m</span>
++      {/* Step 1 — Lock the home position */}
++      <div className="mt-2 rounded-md border border-white/[0.06] bg-[#1a1d23] px-2 py-1.5">
++        <div className="flex items-center justify-between">
++          <span className="flex items-center gap-1.5 text-[10px] text-[#9ba1ab]">
++            <BadgeCheck size={12} className={homeLocked ? 'text-emerald-400' : 'text-zinc-500'} />
++            1 · Home Lock
++          </span>
++          <span
++            className={`font-mono text-[9.5px] ${homeLocked ? 'text-emerald-300' : 'text-zinc-500'}`}
++          >
++            {homeLocked && preflight.homePose
++              ? `LOCKED (${preflight.homePose.x.toFixed(2)}, ${preflight.homePose.y.toFixed(2)}, ${preflight.homePose.yaw.toFixed(2)})`
++              : 'UNLOCKED'}
++          </span>
++        </div>
++        <button
++          type="button"
++          onClick={onConfirmHome}
++          className="mt-1 flex w-full items-center justify-center gap-1.5 rounded-md border border-[#e59a6e]/50 bg-[#e59a6e]/15 py-1 text-[10.5px] font-semibold text-[#f3b692] transition-colors hover:bg-[#e59a6e]/25"
++        >
++          <Lock size={11} />
++          Lock Home Position
++        </button>
++      </div>
++
++      {/* Step 2 — Maze entry point */}
++      <div
++        className={`mt-1.5 rounded-md border border-white/[0.06] bg-[#1a1d23] px-2 py-1.5 ${homeLocked ? '' : 'opacity-55'}`}
++      >
++        <div className="flex items-center justify-between">
++          <span className="flex items-center gap-1.5 text-[10px] text-[#9ba1ab]">
++            <MapPin size={12} className={entrySet ? 'text-emerald-400' : 'text-zinc-500'} />
++            2 · Entry Point
++          </span>
++          {preflight.entryWaypoint ? (
++            <span className="font-mono text-[9.5px] text-emerald-300">
++              P_entry ({preflight.entryWaypoint.x.toFixed(2)},{' '}
++              {preflight.entryWaypoint.y.toFixed(2)})
++            </span>
++          ) : (
++            <span className="font-mono text-[9.5px] text-zinc-500">not set</span>
++          )}
 +        </div>
 +        <div className="mt-1 grid grid-cols-3 gap-1">
 +          {ENTRY_CHOICES.map((v) => (
 +            <button
 +              key={v}
 +              type="button"
++              disabled={!homeLocked}
 +              onClick={() => setEntryForwardM(v)}
-+              className={`rounded-md py-1 text-[10.5px] font-semibold transition-colors ${
++              className={`rounded-md py-1 text-[10px] font-semibold transition-colors ${
 +                entryForwardM === v
 +                  ? 'bg-[#e59a6e] text-[#17191d]'
 +                  : 'bg-[#2a2d34] text-[#e8eaed] hover:bg-[#353942]'
-+              }`}
++              } ${homeLocked ? '' : 'cursor-not-allowed'}`}
 +            >
 +              {v.toFixed(1)} m
 +            </button>
 +          ))}
 +        </div>
++        <button
++          type="button"
++          disabled={!homeLocked}
++          onClick={() => onSetEntry(entryForwardM)}
++          title={
++            homeLocked
++              ? 'Project the maze-entry waypoint along the locked heading'
++              : 'Lock the home position first'
++          }
++          className={`mt-1 w-full rounded-md py-1 text-[10.5px] font-semibold transition-colors ${
++            homeLocked
++              ? 'border border-sky-400/50 bg-sky-400/15 text-sky-200 hover:bg-sky-400/25'
++              : 'cursor-not-allowed bg-[#2a2d34] text-zinc-500'
++          }`}
++        >
++          Set Entry Point (forward, yaw₀)
++        </button>
 +      </div>
 +
-+      {/* Projected entry waypoint */}
-+      <div className="mt-1.5 flex items-center gap-1.5 rounded-md bg-[#1a1d23] px-2 py-1.5 text-[10px] text-[#9ba1ab]">
-+        <MapPin size={12} className="text-[#e59a6e]" />
-+        {preflight.entryWaypoint ? (
-+          <span className="font-mono text-[#e8eaed]">
-+            P_entry ({preflight.entryWaypoint.x.toFixed(2)},{' '}
-+            {preflight.entryWaypoint.y.toFixed(2)})
++      {/* Step 3 — Start the autonomous flight */}
++      <div
++        className={`mt-1.5 rounded-md border border-white/[0.06] bg-[#1a1d23] px-2 py-1.5 ${canStart ? '' : 'opacity-55'}`}
++      >
++        <div className="flex items-center gap-1.5 text-[10px] text-[#9ba1ab]">
++          {homeLocked && entrySet ? (
++            <CheckCircle2 size={12} className="text-emerald-400" />
++          ) : (
++            <Circle size={12} className="text-zinc-500" />
++          )}
++          3 · Autonomous Flight
++          <span className="ml-auto font-mono text-[9px] text-zinc-500">
++            ARM_TAKEOFF → ENTER_MAZE → EXPLORE
 +          </span>
-+        ) : (
-+          <span>P_entry not projected</span>
-+        )}
++        </div>
++        <button
++          type="button"
++          disabled={!canStart}
++          onClick={onStartMission}
++          title={
++            canStart
++              ? 'Start the autonomous mission'
++              : 'Requires home lock + entry point + H-Flow lock'
++          }
++          className={`mt-1 flex w-full items-center justify-center gap-1.5 rounded-md py-1.5 text-[11.5px] font-semibold transition-colors ${
++            canStart
++              ? 'bg-emerald-500/85 text-[#0c1a12] hover:bg-emerald-400'
++              : 'cursor-not-allowed bg-[#2a2d34] text-zinc-500'
++          }`}
++        >
++          <Play size={12} />
++          Start Autonomous Flight
++        </button>
 +      </div>
-+
-+      {/* Actions */}
-+      <button
-+        type="button"
-+        onClick={() => onConfirmHome(entryForwardM)}
-+        className="mt-2 w-full rounded-md border border-[#e59a6e]/50 bg-[#e59a6e]/15 py-1.5 text-[11px] font-semibold text-[#f3b692] transition-colors hover:bg-[#e59a6e]/25"
-+      >
-+        Confirm Home Position
-+      </button>
-+      <button
-+        type="button"
-+        disabled={!canStart}
-+        onClick={onStartMission}
-+        title={
-+          canStart
-+            ? 'Start the autonomous mission'
-+            : 'Requires home lock + H-Flow lock'
-+        }
-+        className={`mt-1.5 flex w-full items-center justify-center gap-1.5 rounded-md py-1.5 text-[11.5px] font-semibold transition-colors ${
-+          canStart
-+            ? 'bg-emerald-500/85 text-[#0c1a12] hover:bg-emerald-400'
-+            : 'cursor-not-allowed bg-[#2a2d34] text-zinc-500'
-+        }`}
-+      >
-+        <Play size={12} />
-+        Start Mission
-+      </button>
 +    </section>
 +  );
 +};
@@ -375,7 +473,7 @@ index 3e807a0..c0a1729 100644
        if (s.trajectory.length >= 2) {
          ctx.lineWidth = 2.4;
 diff --git a/src/engine/liveBridge.ts b/src/engine/liveBridge.ts
-index 178a762..8dd7b5d 100644
+index 178a762..5afa5cf 100644
 --- a/src/engine/liveBridge.ts
 +++ b/src/engine/liveBridge.ts
 @@ -106,6 +106,11 @@ export interface IncomingTelemetryPatch {
@@ -418,24 +516,29 @@ index 178a762..8dd7b5d 100644
            if (Array.isArray(body.detections)) {
              patch.detections = body.detections
                .map((item: unknown): LiveVisionDetection | null => {
-@@ -442,6 +468,27 @@ export class TelemetryBridgeClient {
+@@ -442,6 +468,32 @@ export class TelemetryBridgeClient {
      return this.publishCommand(command, params);
    }
  
-+  /** Preflight home lock (NIDAR ENTER_MAZE workflow): confirm the home
-+   *  position and project the maze-entry waypoint on the drone's heading. */
++  /** Preflight home lock (NIDAR ENTER_MAZE workflow). Two-step: call with
++   *  `entryForwardM` omitted to lock the home position only (stage 1); call
++   *  again with the entry distance to project the maze-entry waypoint
++   *  (stage 2). A one-shot call with both is also accepted by the drone. */
 +  sendPreflightHomeLock(
-+    entryForwardM: number,
++    entryForwardM?: number,
 +    takeoffAltM = 1.2,
 +    requireHflowLock = true,
 +  ): boolean {
-+    return this.sendRaw({
++    const frame: Record<string, unknown> = {
 +      type: 'preflight_home_lock',
 +      confirm_home: true,
-+      entry_forward_m: entryForwardM,
 +      takeoff_alt_m: takeoffAltM,
 +      require_hflow_lock: requireHflowLock,
-+    });
++    };
++    if (typeof entryForwardM === 'number') {
++      frame.entry_forward_m = entryForwardM;
++    }
++    return this.sendRaw(frame);
 +  }
 +
 +  /** Start the autonomous mission (gated on home lock + H-Flow lock). */

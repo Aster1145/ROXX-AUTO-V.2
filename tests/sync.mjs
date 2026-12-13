@@ -92,7 +92,22 @@ try {
   const ws = await connect(`ws://127.0.0.1:${PORT}`);
   console.log(`-- loopback connected on ws://127.0.0.1:${PORT}`);
 
-  // 1. spec frame -> accepted, P_entry = P_home + 1.5 m along yaw 0
+  // 1. staged flow: stage 1 locks the home only (no entry_forward_m)
+  const homeLockFrame = {
+    type: 'preflight_home_lock',
+    confirm_home: true,
+    takeoff_alt_m: 1.2,
+    require_hflow_lock: true,
+  };
+  let ack = await request(ws, homeLockFrame, 'preflight_ack');
+  check('stage 1: home lock accepted', ack.accepted === true, ack.reason);
+  check(
+    'stage 1: home locked, entry pending',
+    ack.home_pose && ack.entry_waypoint === null,
+    JSON.stringify({ home: ack.home_pose, entry: ack.entry_waypoint }),
+  );
+
+  // 2. stage 2: the entry point given as its own step -> P_entry = P_home + 1.5 m along yaw 0
   const specFrame = {
     type: 'preflight_home_lock',
     confirm_home: true,
@@ -100,7 +115,7 @@ try {
     takeoff_alt_m: 1.2,
     require_hflow_lock: true,
   };
-  let ack = await request(ws, specFrame, 'preflight_ack');
+  ack = await request(ws, specFrame, 'preflight_ack');
   check('preflight_home_lock accepted', ack.accepted === true, ack.reason);
   check(
     'entry waypoint projected (P_home + 1.5 m)',
@@ -132,6 +147,7 @@ try {
   check('scenario: ENTER_MAZE -> EXPLORE', res.enter_maze_to_explore === true, JSON.stringify(res));
   check('scenario: ASTAR_RTL routes P_entry -> P_home', res.astar_rtl_via_entry === true, JSON.stringify(res));
   check('scenario: preflight lock math + rejections', res.preflight_lock_math === true && res.validate_rejects === true, JSON.stringify(res));
+  check('scenario: staged flow (lock -> entry -> start)', res.staged_flow === true, JSON.stringify(res));
 
   ws.close();
 } catch (err) {

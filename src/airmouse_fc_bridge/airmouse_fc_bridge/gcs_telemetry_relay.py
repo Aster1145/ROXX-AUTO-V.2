@@ -85,13 +85,22 @@ def validate_preflight_home_lock(frame, armed, mission_state, hflow_healthy=None
         return False, ('H-Flow lock unhealthy '
                        '(optical flow quality / rangefinder invalid)'), None
     try:
-        entry = float(frame.get('entry_forward_m', 1.5))
+        entry_raw = frame.get('entry_forward_m', None)
     except (TypeError, ValueError):
         return False, 'entry_forward_m must be a number', None
-    if not (ENTRY_FORWARD_CHOICES[0] - 1e-6 <= entry
-            <= ENTRY_FORWARD_CHOICES[-1] + 1e-6):
-        return False, 'entry_forward_m outside [1.0, 2.0]', None
-    entry = min(ENTRY_FORWARD_CHOICES, key=lambda v: abs(v - entry))
+    entry = None
+    if entry_raw is not None:
+        # Stage 2 (entry point): optional per-step, must match the GCS
+        # selector values when given. Absent entry_forward_m = stage 1
+        # (home lock only).
+        try:
+            entry = float(entry_raw)
+        except (TypeError, ValueError):
+            return False, 'entry_forward_m must be a number', None
+        if not (ENTRY_FORWARD_CHOICES[0] - 1e-6 <= entry
+                <= ENTRY_FORWARD_CHOICES[-1] + 1e-6):
+            return False, 'entry_forward_m outside [1.0, 2.0]', None
+        entry = min(ENTRY_FORWARD_CHOICES, key=lambda v: abs(v - entry))
     try:
         alt = float(frame.get('takeoff_alt_m', 1.2))
     except (TypeError, ValueError):
@@ -442,9 +451,13 @@ class GcsTelemetryRelay(Node):
         msg = String()
         msg.data = json.dumps(norm)
         self._preflight_pub.publish(msg)
-        self._status_text = (f'PREFLIGHT LOCK CONFIRMED: entry '
-                             f'{norm["entry_forward_m"]} m forward, takeoff '
-                             f'{norm["takeoff_alt_m"]} m AGL')
+        if norm['entry_forward_m'] is None:
+            self._status_text = ('PREFLIGHT HOME LOCK CONFIRMED — now set '
+                                 'the maze entry point')
+        else:
+            self._status_text = (f'PREFLIGHT ENTRY SET: entry '
+                                 f'{norm["entry_forward_m"]} m forward, takeoff '
+                                 f'{norm["takeoff_alt_m"]} m AGL')
         self.get_logger().info(self._status_text)
 
     def _handle_gcs_command(self, cmd: dict):
