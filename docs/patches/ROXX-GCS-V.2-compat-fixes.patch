@@ -1,0 +1,205 @@
+diff --git a/src/App.tsx b/src/App.tsx
+index 53e2aa8..10cbb91 100644
+--- a/src/App.tsx
++++ b/src/App.tsx
+@@ -446,6 +446,10 @@ export function App() {
+             downwardTof: {
+               ...t.perception.downwardTof,
+               rangeM: patch.tofRangeM ?? t.perception.downwardTof.rangeM,
++              valid:
++                patch.tofRangeM === undefined
++                  ? t.perception.downwardTof.valid
++                  : patch.tofRangeM >= 0.08,
+             },
+           },
+         },
+@@ -1058,11 +1062,12 @@ export function App() {
+ 
+   const effectivePreflight = useMemo<PreflightHomeLockState>(() => {
+     const p = activeWorld.telemetry.pose;
++    // LIVE: trust the drone's own H-Flow verdict (it checks optical-flow
++    // quality + rangefinder freshness); Q/ToF readouts are advisory. SIM
++    // keeps the local check on the simulated sensors.
+     const hflowOk =
+       dataSource === 'LIVE'
+-        ? preflightState.hflowHealthy &&
+-          activeWorld.telemetry.perception.opticalFlow.quality >= 100 &&
+-          activeWorld.telemetry.perception.downwardTof.valid
++        ? preflightState.hflowHealthy
+         : activeWorld.telemetry.perception.opticalFlow.quality >= 100 &&
+           activeWorld.telemetry.perception.downwardTof.valid;
+     const baseHome = preflightState.homePose ?? { x: p.x, y: p.y, yawRad: p.yawRad };
+@@ -1099,26 +1104,22 @@ export function App() {
+   const handleConfirmHomeLock = useCallback(() => {
+     const p = activeWorld.telemetry.pose;
+     const homePose = { x: +p.x.toFixed(2), y: +p.y.toFixed(2), yawRad: p.yawRad };
+-    const d = preflightState.entryForwardM;
+-    const entryWaypoint = {
+-      x: +(homePose.x + d * Math.cos(homePose.yawRad)).toFixed(2),
+-      y: +(homePose.y + d * Math.sin(homePose.yawRad)).toFixed(2),
+-      yawRad: homePose.yawRad,
+-    };
+     setPreflightState((prev) => ({
+       ...prev,
+       homeLocked: true,
+       homePose,
+-      entryWaypoint,
++      entryConfirmed: false,
++      entryWaypoint: null,
+     }));
+     if (dataSource === 'LIVE') {
+-      bridgeClientRef.current?.sendPreflightHomeLock(d, preflightState.takeoffAltM, radxaWsUrl);
++      // Stage 1: lock the home position only — the entry point is step 2.
++      bridgeClientRef.current?.sendPreflightHomeLock(undefined, preflightState.takeoffAltM, radxaWsUrl);
+     }
+     showToast(
+       `Step 1 Complete: Home Locked (${homePose.x.toFixed(1)}, ${homePose.y.toFixed(1)}) — Next: Set Entry Point`,
+       'ok'
+     );
+-  }, [activeWorld.telemetry.pose, dataSource, preflightState.entryForwardM, preflightState.takeoffAltM, radxaWsUrl, showToast]);
++  }, [activeWorld.telemetry.pose, dataSource, preflightState.takeoffAltM, radxaWsUrl, showToast]);
+ 
+   const handleEntryForwardChange = useCallback((meters: number) => {
+     setPreflightState((prev) => {
+@@ -1164,25 +1165,43 @@ export function App() {
+         y: activeWorld.telemetry.pose.y,
+         yawRad: activeWorld.telemetry.pose.yawRad,
+       };
+-      const dist = +Math.max(0.5, Math.hypot(wx - home.x, wy - home.y)).toFixed(2);
+-      const yaw = Math.atan2(wy - home.y, wx - home.x);
++      // The drone projects P_entry along the locked heading (yaw0) at a fixed
++      // distance (1.0 | 1.5 | 2.0 m). Snap the picked distance to that
++      // selector and project along yaw0 so the displayed gate is exactly the
++      // gate the drone will fly through.
++      const rawDist = Math.hypot(wx - home.x, wy - home.y);
++      const dist = Math.round(Math.min(2.0, Math.max(1.0, rawDist)) * 2) / 2;
++      const bearing = Math.atan2(wy - home.y, wx - home.x);
++      const offAxis = Math.abs(
++        Math.atan2(Math.sin(bearing - home.yawRad), Math.cos(bearing - home.yawRad)),
++      );
++      const entryWaypoint = {
++        x: +(home.x + dist * Math.cos(home.yawRad)).toFixed(2),
++        y: +(home.y + dist * Math.sin(home.yawRad)).toFixed(2),
++        yawRad: home.yawRad,
++      };
+       setPickEntryMode(false);
+       setPreflightState((prev) => ({
+         ...prev,
+         homeLocked: true,
+         homePose: home,
+         entryConfirmed: true,
+-        entryForwardM: Math.min(2.0, Math.max(1.0, dist)),
+-        entryWaypoint: { x: wx, y: wy, yawRad: yaw },
++        entryForwardM: dist,
++        entryWaypoint,
+       }));
+       if (dataSource === 'LIVE') {
+         bridgeClientRef.current?.sendPreflightHomeLock(
+-          Math.min(2.0, Math.max(1.0, dist)),
++          dist,
+           effectivePreflight.takeoffAltM,
+           radxaWsUrl
+         );
+       }
+-      showToast(`Step 2 Complete: P_entry set at (${wx.toFixed(1)}, ${wy.toFixed(1)})`, 'ok');
++      showToast(
++        offAxis > 0.35
++          ? `Step 2 Complete: pick was off the yaw0 bearing — P_entry snapped to (${entryWaypoint.x.toFixed(1)}, ${entryWaypoint.y.toFixed(1)}) at ${dist.toFixed(1)} m`
++          : `Step 2 Complete: P_entry set at (${entryWaypoint.x.toFixed(1)}, ${entryWaypoint.y.toFixed(1)})`,
++        offAxis > 0.35 ? 'info' : 'ok',
++      );
+     },
+     [activeWorld.telemetry.pose, dataSource, effectivePreflight.homePose, effectivePreflight.takeoffAltM, radxaWsUrl, showToast]
+   );
+diff --git a/src/components/PreflightCard.tsx b/src/components/PreflightCard.tsx
+index 04fdce3..27b23ba 100644
+--- a/src/components/PreflightCard.tsx
++++ b/src/components/PreflightCard.tsx
+@@ -110,7 +110,7 @@ export const PreflightCard: React.FC<PreflightCardProps> = ({
+             type="range"
+             min={1.0}
+             max={2.0}
+-            step={0.25}
++            step={0.5}
+             value={preflight.entryForwardM}
+             onChange={(e) => onEntryForwardChange(Number(e.target.value))}
+             className="flex-1 accent-[#e59a6e] cursor-pointer"
+diff --git a/src/engine/liveBridge.ts b/src/engine/liveBridge.ts
+index 9275438..c0ad626 100644
+--- a/src/engine/liveBridge.ts
++++ b/src/engine/liveBridge.ts
+@@ -338,23 +338,37 @@ export class TelemetryBridgeClient {
+           if (typeof body.radxaTempC === 'number') patch.radxaTempC = body.radxaTempC;
+           if (typeof body.oakdFps === 'number') patch.oakdFps = body.oakdFps;
+           if (typeof body.ambientLux === 'number') patch.ambientLux = body.ambientLux;
+-          if (typeof body.mission_state === 'string') patch.missionState = body.mission_state;
+-          if (typeof body.home_locked === 'boolean') patch.homeLocked = body.home_locked;
+-          if (typeof body.hflow_healthy === 'boolean') patch.hflowHealthy = body.hflow_healthy;
+-          if (body.home_pose && typeof body.home_pose === 'object') {
++          // NOTE: the relay patch is camelCase (missionState, homeLocked,
++          // homePose {x,y,yaw}, entryWaypoint {x,y,yaw}, hflowHealthy,
++          // flowQuality, flowVx, flowVy, tofRangeM, statusText). Snake_case
++          // aliases are accepted as fallback for /mission/state passthroughs.
++          const msBody = body.missionState ?? body.mission_state;
++          if (typeof msBody === 'string') patch.missionState = msBody;
++          const hlBody = body.homeLocked ?? body.home_locked;
++          if (typeof hlBody === 'boolean') patch.homeLocked = hlBody;
++          const hfBody = body.hflowHealthy ?? body.hflow_healthy;
++          if (typeof hfBody === 'boolean') patch.hflowHealthy = hfBody;
++          const hpBody = body.homePose ?? body.home_pose;
++          if (hpBody && typeof hpBody === 'object') {
+             patch.homePose = {
+-              x: Number(body.home_pose.x ?? 0),
+-              y: Number(body.home_pose.y ?? 0),
+-              yawRad: Number(body.home_pose.yaw ?? body.home_pose.yawRad ?? 0),
++              x: Number(hpBody.x ?? 0),
++              y: Number(hpBody.y ?? 0),
++              yawRad: Number(hpBody.yaw ?? hpBody.yawRad ?? 0),
+             };
+           }
+-          if (body.entry_waypoint && typeof body.entry_waypoint === 'object') {
++          const epBody = body.entryWaypoint ?? body.entry_waypoint;
++          if (epBody && typeof epBody === 'object') {
+             patch.entryWaypoint = {
+-              x: Number(body.entry_waypoint.x ?? 0),
+-              y: Number(body.entry_waypoint.y ?? 0),
+-              yawRad: Number(body.entry_waypoint.yaw ?? body.entry_waypoint.yawRad ?? 0),
++              x: Number(epBody.x ?? 0),
++              y: Number(epBody.y ?? 0),
++              yawRad: Number(epBody.yaw ?? epBody.yawRad ?? 0),
+             };
+           }
++          if (typeof body.flowQuality === 'number') patch.flowQuality = body.flowQuality;
++          if (typeof body.flowVx === 'number') patch.flowVx = body.flowVx;
++          if (typeof body.flowVy === 'number') patch.flowVy = body.flowVy;
++          if (typeof body.tofRangeM === 'number') patch.tofRangeM = body.tofRangeM;
++          if (typeof body.statusText === 'string') patch.statusText = body.statusText;
+           if (Array.isArray(body.detections)) {
+             patch.detections = body.detections
+               .map((item: unknown): LiveVisionDetection | null => {
+@@ -450,17 +464,22 @@ export class TelemetryBridgeClient {
+   }
+ 
+   sendPreflightHomeLock(
+-    entryForwardM: number,
++    entryForwardM?: number,
+     takeoffAltM = 1.2,
+     radxaWsUrl = 'ws://192.168.0.10:8765'
+   ): boolean {
+-    const payload = {
++    // Stage 1 (lock home only): omit entry_forward_m. Stage 2 (set the maze
++    // entry): pass the entry distance (1.0 | 1.5 | 2.0 m). The drone accepts
++    // one-shot frames too, but the staged flow keeps the two steps separate.
++    const payload: Record<string, unknown> = {
+       type: 'preflight_home_lock',
+       confirm_home: true,
+-      entry_forward_m: entryForwardM,
+       takeoff_alt_m: takeoffAltM,
+       require_hflow_lock: true,
+     };
++    if (typeof entryForwardM === 'number') {
++      payload.entry_forward_m = entryForwardM;
++    }
+     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+       return this.sendRaw(payload);
+     }
