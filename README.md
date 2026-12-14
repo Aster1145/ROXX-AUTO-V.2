@@ -298,6 +298,45 @@ victim, approaches to 2.2 m, hovers 5 s, records the survivor (`S1`–`S6` on
 the maze* back home instead of ArduPilot RTL (which would fly into walls
 indoors).
 
+## 7a. Preflight Home Lock & automated maze entry (`ENTER_MAZE`)
+
+NIDAR missions start on the 2 ft × 2 ft launch pad *outside* the entrance;
+the drone must enter, explore, and **exit through the same opening**. The
+autonomous flight is started in **three operator steps** (implemented across
+this workspace and ROXX-GCS-V.2, identical for SITL (`run_mission.sh sitl`)
+and real flight (`run_mission.sh hw`)):
+
+1. **Lock the home position** (GCS, IDLE + disarmed): the operator confirms
+   home; the GCS sends
+   `{"type": "preflight_home_lock", "confirm_home": true, "takeoff_alt_m": 1.2,
+   "require_hflow_lock": true}` (no `entry_forward_m`) on the :8765 WebSocket.
+   The relay validates it (rejects when armed / not `IDLE` / H-Flow lock
+   unhealthy) and forwards it to `mission_manager`, which stores
+   `P_home = (x0, y0, yaw0)` and immediately broadcasts `homeLocked` +
+   `homePose` in the telemetry patch.
+2. **Give the entry point**: the operator picks the entry distance
+   (`entry_forward_m` = 1.0 / 1.5 / 2.0 m forward along yaw0) and confirms;
+   the GCS re-sends the same frame with `entry_forward_m`. The mission
+   manager keeps the locked home and projects
+   `P_entry = (x0 + d·cos yaw0, y0 + d·sin yaw0, yaw0)`, broadcast as
+   `entryWaypoint` (rendered on the GCS map as an entry-gate marker
+   connected to `P_home`). A one-shot frame with both steps is also
+   accepted.
+3. **Start the autonomous flight**: `START_MISSION` is rejected unless the
+   home is locked **and** the entry point is set (the GCS button also
+   requires the H-Flow lock to be green). Then:
+
+   - **`ARM_TAKEOFF`:** climb to 1.2 m AGL and hold at `P_home` (EKF3 +
+     H-Flow velocity/ToF aiding).
+   - **`ENTER_MAZE`:** verify forward LiDAR (`/scan`, ±30° sector) clearance
+     for the entry leg, then command `path_follower` from `P_home` to
+     `P_entry`. Within **0.15 m** of `P_entry` the FSM auto-transitions to
+     `EXPLORE`. (Without a preflight lock the mission keeps the fallback
+     `ARM_TAKEOFF → EXPLORE`.)
+   - **`ASTAR_RTL` (exit routing):** A* first to `P_entry` (inside the
+     entrance), then the straight exit segment `P_entry → P_home`, then
+     `LAND`/`DONE` — the drone exits cleanly through the designated opening.
+
 ## 8. ROXX GCS V.2 integration
 
 This workspace is wire-compatible with **[ROXX-GCS-V.2](https://github.com/Aster1145/ROXX-GCS-V.2)**
@@ -458,10 +497,20 @@ are in `static_tf.launch.py` — edit the XYZ there for your airframe.
 
 ## 12. Testing without hardware
 
+All suites are ROS-free (stubbed) and live in `tests/`:
+
 ```bash
-# pure-algorithm sanity (no ROS needed): maze, raycast, WFD, A*, ENU<->NED
-# unit-level entry points live next to the code, e.g.:
-python3 -c "from airmouse_sim.sim_maze_harness import generate_maze; print(generate_maze(42, 15.0)[:3])"
+# pure-algorithm sanity: maze, raycast, WFD, A*, ENU<->NED
+python3 tests/smoke_test.py
+
+# ROXX GCS V.2 wire compatibility (WebSocket handshake, commands, MJPEG)
+python3 tests/gcs_compat_test.py
+
+# Preflight Home Lock & ENTER_MAZE workflow (unit + FSM scenarios)
+python3 tests/fixture.py
+
+# same workflow over a real WebSocket loopback (Node >= 21; needs numpy)
+PYTHON=/tmp/venv/bin/python node tests/sync.mjs
 
 # the sim world can run standalone (no SITL) with cmd_vel integration:
 ros2 run airmouse_sim sim_maze_harness --ros-args -p pose_source:=cmd_vel \

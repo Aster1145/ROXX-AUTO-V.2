@@ -50,7 +50,7 @@ import rclpy
 from rclpy.node import Node
 from nav_msgs.msg import OccupancyGrid, Odometry
 from sensor_msgs.msg import BatteryState, Imu, Range
-from std_msgs.msg import String
+from std_msgs.msg import Bool, String
 from vision_msgs.msg import Detection3DArray
 
 from airmouse_fc_bridge.ws_lite import WebSocketServer
@@ -59,6 +59,61 @@ from airmouse_fc_bridge.ws_lite import WebSocketServer
 def yaw_from_quat(q) -> float:
     return math.atan2(2.0 * (q.w * q.z + q.x * q.y),
                       1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+
+
+ENTRY_FORWARD_CHOICES = (1.0, 1.5, 2.0)
+
+
+def validate_preflight_home_lock(frame, armed, mission_state, hflow_healthy=None):
+    """Validate a GCS ``preflight_home_lock`` frame (shared with tests).
+
+    Returns ``(ok, reason, normalized)``. Rejects when the vehicle is armed
+    or in flight (anything but ``IDLE``), when ``confirm_home`` is not set,
+    when the H-Flow lock is required but unhealthy, or when the entry /
+    takeoff values are outside bounds. The normalized frame snaps
+    ``entry_forward_m`` to the GCS selector values.
+    """
+    if not isinstance(frame, dict):
+        return False, 'malformed frame', None
+    if armed:
+        return False, 'vehicle armed or in flight', None
+    if str(mission_state or 'IDLE').upper() != 'IDLE':
+        return False, f'mission state is {mission_state}, expected IDLE', None
+    if not frame.get('confirm_home', False):
+        return False, 'confirm_home not set', None
+    if frame.get('require_hflow_lock', True) and hflow_healthy is False:
+        return False, ('H-Flow lock unhealthy '
+                       '(optical flow quality / rangefinder invalid)'), None
+    try:
+        entry_raw = frame.get('entry_forward_m', None)
+    except (TypeError, ValueError):
+        return False, 'entry_forward_m must be a number', None
+    entry = None
+    if entry_raw is not None:
+        # Stage 2 (entry point): optional per-step, must match the GCS
+        # selector values when given. Absent entry_forward_m = stage 1
+        # (home lock only).
+        try:
+            entry = float(entry_raw)
+        except (TypeError, ValueError):
+            return False, 'entry_forward_m must be a number', None
+        if not (ENTRY_FORWARD_CHOICES[0] - 1e-6 <= entry
+                <= ENTRY_FORWARD_CHOICES[-1] + 1e-6):
+            return False, 'entry_forward_m outside [1.0, 2.0]', None
+        entry = min(ENTRY_FORWARD_CHOICES, key=lambda v: abs(v - entry))
+    try:
+        alt = float(frame.get('takeoff_alt_m', 1.2))
+    except (TypeError, ValueError):
+        return False, 'takeoff_alt_m must be a number', None
+    if not (0.5 <= alt <= 2.2):
+        return False, 'takeoff_alt_m outside [0.5, 2.2]', None
+    return True, '', {
+        'type': 'preflight_home_lock',
+        'confirm_home': True,
+        'entry_forward_m': entry,
+        'takeoff_alt_m': round(alt, 2),
+        'require_hflow_lock': bool(frame.get('require_hflow_lock', True)),
+    }
 
 
 class GcsTelemetryRelay(Node):
@@ -93,6 +148,10 @@ class GcsTelemetryRelay(Node):
         self.declare_parameter('vio_status_topic', '/vio/status')
         self.declare_parameter('flow_topic', '/fc/optical_flow')
         self.declare_parameter('rangefinder_topic', '/fc/rangefinder')
+        self.declare_parameter('preflight_topic', '/gcs/preflight')
+        self.declare_parameter('mission_start_topic', '/mission/start')
+        self.declare_parameter('hflow_min_quality', 10.0)
+        self.declare_parameter('hflow_max_age', 2.0)
         # NIDAR 1 m x 1 m reference grid (arena spans [ox, ox+15) x [oy, oy+15))
         self.declare_parameter('grid_origin_x', -7.5)
         self.declare_parameter('grid_origin_y', -7.5)
@@ -134,7 +193,11 @@ class GcsTelemetryRelay(Node):
         self._last_vio_t = 0.0
         self._last_local_z = None
         self._flow = None            # Holybro H-Flow optical flow sample
+        self._flow_t = 0.0
         self._tof_range = None       # downward ToF range [m]
+        self._tof_t = 0.0
+        self._hflow_min_quality = float(g('hflow_min_quality'))
+        self._hflow_max_age = float(g('hflow_max_age'))
         self._grid_origin = (float(g('grid_origin_x')), float(g('grid_origin_y')))
         self._tag_notices = []       # (t, "SURVIVOR S3 TAGGED - GRID G7")
         self._seen_found = set()
@@ -184,6 +247,10 @@ class GcsTelemetryRelay(Node):
                                  self._on_rangefinder, 10)
 
         self._gcs_cmd_pub = self.create_publisher(String, '/fc/cmd', 10)
+        self._preflight_pub = self.create_publisher(String,
+                                                    str(g('preflight_topic')), 10)
+        self._mission_start_pub = self.create_publisher(Bool,
+                                                        str(g('mission_start_topic')), 10)
 
         self.create_timer(1.0 / self._telemetry_rate, self._tx_telemetry)
         self.create_timer(1.0 / self._map_rate, self._tx_map)
@@ -294,12 +361,25 @@ class GcsTelemetryRelay(Node):
     def _on_optical_flow(self, msg: String):
         try:
             self._flow = json.loads(msg.data)
+            self._flow_t = time.monotonic()
         except (ValueError, TypeError):
             pass
 
     def _on_rangefinder(self, msg: Range):
         if math.isfinite(msg.range) and msg.range > 0.0:
             self._tof_range = float(msg.range)
+            self._tof_t = time.monotonic()
+
+    def _hflow_healthy(self) -> bool:
+        """H-Flow lock health: fresh optical flow with usable quality and a
+        valid downward ToF reading (Holybro H-Flow DroneCAN/MAVLink stream)."""
+        now = time.monotonic()
+        flow_ok = (self._flow is not None
+                   and now - self._flow_t < self._hflow_max_age
+                   and float(self._flow.get('quality', 0)) >= self._hflow_min_quality)
+        tof_ok = (self._tof_range is not None
+                  and now - self._tof_t < self._hflow_max_age)
+        return bool(flow_ok and tof_ok)
 
     # ------------------------------------------------------- GCS detections
     def _on_detections(self, msg: Detection3DArray):
@@ -348,8 +428,37 @@ class GcsTelemetryRelay(Node):
                     self._handle_gcs_command(json.loads(payload)
                                              if payload.startswith('{') else {})
             return
+        if frame.get('type') == 'preflight_home_lock':
+            self._handle_preflight_home_lock(frame)
+            return
         if frame.get('type') == 'MAV_CMD' or 'command' in frame:
             self._handle_gcs_command(frame)
+
+    def _handle_preflight_home_lock(self, frame: dict):
+        """Validate the GCS preflight home-lock request and forward it to the
+        mission manager (``/gcs/preflight``) on success."""
+        try:
+            mission_state = str(json.loads(self._mission_state).get('state',
+                                                                    'IDLE'))
+        except (ValueError, TypeError):
+            mission_state = 'IDLE'
+        ok, reason, norm = validate_preflight_home_lock(
+            frame, bool(self._fc['armed']), mission_state, self._hflow_healthy())
+        if not ok:
+            self._status_text = f'PREFLIGHT HOME LOCK REJECTED: {reason}'
+            self.get_logger().warning(self._status_text)
+            return
+        msg = String()
+        msg.data = json.dumps(norm)
+        self._preflight_pub.publish(msg)
+        if norm['entry_forward_m'] is None:
+            self._status_text = ('PREFLIGHT HOME LOCK CONFIRMED — now set '
+                                 'the maze entry point')
+        else:
+            self._status_text = (f'PREFLIGHT ENTRY SET: entry '
+                                 f'{norm["entry_forward_m"]} m forward, takeoff '
+                                 f'{norm["takeoff_alt_m"]} m AGL')
+        self.get_logger().info(self._status_text)
 
     def _handle_gcs_command(self, cmd: dict):
         """Map ROXX GCS commands onto the /fc/cmd JSON interface."""
@@ -361,6 +470,14 @@ class GcsTelemetryRelay(Node):
             except (ValueError, TypeError):
                 params = {}
         out = None
+        if name == 'START_MISSION':
+            self._mission_start_pub.publish(Bool(data=True))
+            self.get_logger().info('GCS mission start forwarded to /mission/start')
+            return
+        if name == 'PREFLIGHT_HOME_LOCK':
+            self._handle_preflight_home_lock(
+                {'type': 'preflight_home_lock', **params})
+            return
         if name == 'SET_MODE':
             mode = str(params.get('mode', 'LOITER')).upper()
             out = {'command': 'mode', 'mode': mode}
@@ -437,6 +554,23 @@ class GcsTelemetryRelay(Node):
         elif self._last_local_z is not None and self._last_local_z > 0:
             patch['tofRangeM'] = round(self._last_local_z, 2)   # altitude stand-in
         patch['survivors'] = self._safe_json(self._survivors)
+        try:
+            ms = json.loads(self._mission_state)
+        except (ValueError, TypeError):
+            ms = {}
+        patch['missionState'] = str(ms.get('state', 'IDLE'))
+        patch['hflowHealthy'] = self._hflow_healthy()
+        patch['homeLocked'] = bool(ms.get('home_locked', False))
+        hp = ms.get('home_pose')
+        if isinstance(hp, (list, tuple)) and len(hp) >= 3:
+            patch['homePose'] = {'x': round(float(hp[0]), 3),
+                                 'y': round(float(hp[1]), 3),
+                                 'yaw': round(float(hp[2]), 4)}
+        ep = ms.get('entry_waypoint')
+        if isinstance(ep, (list, tuple)) and len(ep) >= 3:
+            patch['entryWaypoint'] = {'x': round(float(ep[0]), 3),
+                                      'y': round(float(ep[1]), 3),
+                                      'yaw': round(float(ep[2]), 4)}
         text = self._status_text
         now = time.monotonic()
         self._tag_notices = [(t, n) for t, n in self._tag_notices

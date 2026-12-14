@@ -3,7 +3,7 @@
 
 Implements the full autonomous mission loop for NIDAR / Team Roxx Air Vehicles:
 
-    IDLE -> ARM_TAKEOFF -> EXPLORE -> INSPECT -> ASTAR_RTL -> LAND
+    IDLE -> ARM_TAKEOFF -> ENTER_MAZE -> EXPLORE -> INSPECT -> ASTAR_RTL -> LAND
 
 * **IDLE** — waits for ``/mission/start`` (``std_msgs/Bool``) or auto-starts
   (``auto_start``: true in sitl contest mode). Records the home pose.
@@ -34,6 +34,7 @@ import rclpy
 from rclpy.node import Node
 from geometry_msgs.msg import PoseStamped
 from nav_msgs.msg import Odometry
+from sensor_msgs.msg import LaserScan, Range
 from std_msgs.msg import Bool, String
 from vision_msgs.msg import Detection3DArray
 
@@ -41,6 +42,7 @@ from vision_msgs.msg import Detection3DArray
 class State(Enum):
     IDLE = 'IDLE'
     ARM_TAKEOFF = 'ARM_TAKEOFF'
+    ENTER_MAZE = 'ENTER_MAZE'
     EXPLORE = 'EXPLORE'
     INSPECT = 'INSPECT'
     ASTAR_RTL = 'ASTAR_RTL'
@@ -88,6 +90,16 @@ class MissionManager(Node):
         self.declare_parameter('cmd_topic', '/fc/cmd')
         self.declare_parameter('state_topic', '/mission/state')
         self.declare_parameter('survivors_topic', '/survivors')
+        self.declare_parameter('preflight_topic', '/gcs/preflight')
+        self.declare_parameter('scan_topic', '/scan')
+        self.declare_parameter('flow_topic', '/fc/optical_flow')
+        self.declare_parameter('rangefinder_topic', '/fc/rangefinder')
+        self.declare_parameter('entry_reached_radius', 0.15)
+        self.declare_parameter('entry_clearance_margin', 0.3)
+        self.declare_parameter('entry_wait_timeout', 30.0)
+        self.declare_parameter('entry_move_timeout', 45.0)
+        self.declare_parameter('hflow_min_quality', 10.0)
+        self.declare_parameter('hflow_max_age', 2.0)
 
         g = lambda n: self.get_parameter(n).value  # noqa: E731
         self._mode = str(g('mode')).lower()
@@ -102,6 +114,12 @@ class MissionManager(Node):
         self._victim_labels = {s.lower() for s in g('victim_labels')}
         # include the concrete S1..S6 ids as valid detection labels
         self._victim_labels |= {s.lower() for s in self._survivor_ids}
+        self._entry_reached_radius = float(g('entry_reached_radius'))
+        self._entry_clearance_margin = float(g('entry_clearance_margin'))
+        self._entry_wait_timeout = float(g('entry_wait_timeout'))
+        self._entry_move_timeout = float(g('entry_move_timeout'))
+        self._hflow_min_quality = float(g('hflow_min_quality'))
+        self._hflow_max_age = float(g('hflow_max_age'))
 
         # ---- I/O -----------------------------------------------------------
         self._cmd_pub = self.create_publisher(String, str(g('cmd_topic')), 10)
@@ -121,6 +139,14 @@ class MissionManager(Node):
                                  self._on_goal_reached, 10)
         self.create_subscription(String, '/fc/heartbeat',
                                  self._on_fc_heartbeat, 10)
+        self.create_subscription(String, str(g('preflight_topic')),
+                                 self._on_preflight_lock, 10)
+        self.create_subscription(LaserScan, str(g('scan_topic')),
+                                 self._on_scan, 10)
+        self.create_subscription(String, str(g('flow_topic')),
+                                 self._on_flow, 10)
+        self.create_subscription(Range, str(g('rangefinder_topic')),
+                                 self._on_rangefinder, 10)
 
         # ---- mission state -------------------------------------------------
         self._state = State.IDLE
@@ -137,6 +163,17 @@ class MissionManager(Node):
 
         # INSPECT working state
         self._inspect = None            # dict(id, target_xy, phase, t, yaw0)
+
+        # Preflight home lock / maze entry (NIDAR ENTER_MAZE workflow)
+        self._lock = None               # {home(x,y,yaw), entry(x,y,yaw), ...}
+        self._scan = None               # (angle_min, angle_increment, ranges, t)
+        self._flow = None               # H-Flow optical flow sample
+        self._flow_t = 0.0
+        self._tof = None                # H-Flow downward ToF range [m]
+        self._tof_t = 0.0
+        self._entry_move_started = False
+        self._entry_hold_t = 0.0
+        self._rtl_phase = None          # 'entry' | 'exit' | None
 
         self.create_timer(0.2, self._tick)          # 5 Hz FSM
         self.create_timer(1.0, self._publish_state)
@@ -162,6 +199,10 @@ class MissionManager(Node):
             'home': list(self._home) if self._home else None,
             'survivors_found': sum(1 for s in self._survivors.values()
                                    if s['found']),
+            'home_locked': self._lock is not None,
+            'home_pose': list(self._lock['home']) if self._lock else None,
+            'entry_waypoint': (list(self._lock['entry'])
+                               if self._lock and self._lock['entry'] else None),
         })
         self._state_pub.publish(msg)
 
@@ -184,6 +225,11 @@ class MissionManager(Node):
 
     def _on_start(self, msg: Bool):
         if msg.data and self._state == State.IDLE:
+            if not (self._lock and self._lock.get('entry') is not None):
+                self.get_logger().warning(
+                    'START_MISSION rejected: lock the home position and set '
+                    'the entry point first (preflight workflow)')
+                return
             self.get_logger().info('mission start requested (/mission/start)')
             self._set_state(State.ARM_TAKEOFF)
 
@@ -208,6 +254,109 @@ class MissionManager(Node):
 
     def _on_goal_reached(self, msg: Bool):
         self._rtl_goal_reached = bool(msg.data)
+
+    # --------------------------------------------- preflight / sensor input
+    def _on_preflight_lock(self, msg: String):
+        """GCS preflight home lock: store P_home / P_entry and confirm."""
+        try:
+            frame = json.loads(msg.data)
+        except (ValueError, TypeError):
+            self.get_logger().warning('preflight_home_lock: malformed frame')
+            return
+        if self._state != State.IDLE:
+            self.get_logger().warning(
+                f'preflight_home_lock rejected: mission state is '
+                f'{self._state.value}, expected IDLE')
+            return
+        if self._fc['armed']:
+            self.get_logger().warning(
+                'preflight_home_lock rejected: vehicle armed')
+            return
+        if self._pose is None:
+            self.get_logger().warning(
+                'preflight_home_lock rejected: no pose (VIO) available')
+            return
+        if frame.get('require_hflow_lock', True) and not self._hflow_healthy():
+            self.get_logger().warning(
+                'preflight_home_lock rejected: H-Flow lock unhealthy '
+                '(optical flow quality / rangefinder invalid)')
+            return
+        entry_raw = frame.get('entry_forward_m', None)
+        takeoff_alt_m = float(frame.get('takeoff_alt_m', 1.2))
+        takeoff_alt_m = min(max(takeoff_alt_m, 0.5), 2.2)
+        x0, y0, _, yaw0 = self._pose
+        entry_forward_m = None
+        entry = None
+        if entry_raw is None:
+            # Stage 1: lock the home position only. The entry point is a
+            # separate step; any previously projected entry is cleared so
+            # the flow is always lock-home -> set-entry -> start.
+            pass
+        else:
+            entry_forward_m = float(entry_raw)
+            entry_forward_m = min(max(entry_forward_m, 1.0), 2.0)
+            if self._lock is not None and self._lock.get('home') is not None:
+                # Stage 2: keep the previously locked home
+                x0, y0, yaw0 = self._lock['home']
+            entry = (x0 + entry_forward_m * math.cos(yaw0),
+                     y0 + entry_forward_m * math.sin(yaw0), yaw0)
+        self._lock = {
+            'home': (x0, y0, yaw0),
+            'entry': entry,
+            'entry_forward_m': entry_forward_m,
+            'takeoff_alt_m': takeoff_alt_m,
+            't': time.monotonic(),
+        }
+        self._home = (x0, y0, self._pose[2])
+        self._takeoff_alt = takeoff_alt_m
+        if entry is None:
+            self.get_logger().info(
+                f'HOME LOCKED: P_home=({x0:.2f}, {y0:.2f}, {yaw0:.2f}) '
+                f'takeoff {takeoff_alt_m} m — awaiting entry point')
+        else:
+            self.get_logger().info(
+                f'HOME LOCKED: P_home=({x0:.2f}, {y0:.2f}, {yaw0:.2f}) '
+                f'P_entry=({entry[0]:.2f}, {entry[1]:.2f}) '
+                f'entry {entry_forward_m} m, takeoff {takeoff_alt_m} m')
+        self._publish_state()
+
+    def _on_scan(self, msg: LaserScan):
+        self._scan = (msg.angle_min, msg.angle_increment,
+                      list(msg.ranges), time.monotonic())
+
+    def _on_flow(self, msg: String):
+        try:
+            self._flow = json.loads(msg.data)
+            self._flow_t = time.monotonic()
+        except (ValueError, TypeError):
+            pass
+
+    def _on_rangefinder(self, msg: Range):
+        if math.isfinite(msg.range) and msg.range > 0.0:
+            self._tof = float(msg.range)
+            self._tof_t = time.monotonic()
+
+    def _hflow_healthy(self) -> bool:
+        now = time.monotonic()
+        flow_ok = (self._flow is not None
+                   and now - self._flow_t < self._hflow_max_age
+                   and float(self._flow.get('quality', 0))
+                   >= self._hflow_min_quality)
+        tof_ok = self._tof is not None and now - self._tof_t < self._hflow_max_age
+        return bool(flow_ok and tof_ok)
+
+    def _forward_clearance(self):
+        """Minimum LiDAR range within +/-30 deg of body forward (None = no scan)."""
+        if self._scan is None:
+            return None
+        angle_min, inc, ranges, _ = self._scan
+        best = None
+        for i, r in enumerate(ranges):
+            ang = angle_min + i * inc
+            if abs(wrap_angle(ang)) <= math.radians(30.0) and \
+                    math.isfinite(r) and r > 0.05:
+                best = r if best is None else min(best, r)
+        return best
 
     # ------------------------------------------------------------ detections
     def _on_detections(self, msg: Detection3DArray):
@@ -278,11 +427,74 @@ class MissionManager(Node):
                     f'takeoff to {self._takeoff_alt} m (home={self._home})')
             if self._pose is not None and \
                     self._pose[2] - self._home[2] >= 0.85 * self._takeoff_alt:
-                self._enable_follower(True)
-                self._set_state(State.EXPLORE)
+                if self._lock is not None and \
+                        self._lock.get('entry') is not None:
+                    # hold hover at P_home; ENTER_MAZE issues the entry move
+                    self._entry_move_started = False
+                    self._set_state(State.ENTER_MAZE)
+                else:
+                    self._enable_follower(True)
+                    self._set_state(State.EXPLORE)
             elif now - self._state_t > self._takeoff_timeout:
                 self.get_logger().error('takeoff timeout — aborting to LAND')
                 self._set_state(State.LAND)
+
+        elif st == State.ENTER_MAZE:
+            if self._lock is None or self._lock.get('entry') is None:
+                self._enable_follower(True)
+                self._set_state(State.EXPLORE)
+                return
+            ex, ey, _ = self._lock['entry']
+            hx, hy, _ = self._lock['home']
+            entry_dist = math.hypot(ex - hx, ey - hy)
+            if self._pose is not None:
+                d = math.hypot(self._pose[0] - ex, self._pose[1] - ey)
+                if d <= self._entry_reached_radius:
+                    self.get_logger().info(
+                        f'entry waypoint reached ({d:.2f} m) — EXPLORE')
+                    self._set_state(State.EXPLORE)
+                    return
+            if not self._entry_move_started:
+                # position-hold at P_home while checking forward LiDAR clearance
+                if now - self._entry_hold_t > 1.0 and self._pose is not None:
+                    self._entry_hold_t = now
+                    self._send_cmd({'command': 'goto', 'x': hx, 'y': hy,
+                                    'z': self._home[2] + self._takeoff_alt
+                                    if self._home else self._takeoff_alt,
+                                    'yaw': self._lock['home'][2]})
+                clear = self._forward_clearance()
+                if clear is not None and \
+                        clear >= entry_dist + self._entry_clearance_margin:
+                    self.get_logger().info(
+                        f'forward LiDAR clear ({clear:.2f} m) — entering maze '
+                        f'to ({ex:.2f}, {ey:.2f})')
+                    self._entry_move_started = True
+                    self._enable_follower(True)
+                elif clear is not None and now - self._state_t > \
+                        self._entry_wait_timeout:
+                    self.get_logger().warning(
+                        'forward path never cleared — exploring in place')
+                    self._enable_follower(True)
+                    self._set_state(State.EXPLORE)
+                elif clear is None and now - self._state_t > \
+                        self._entry_wait_timeout:
+                    self.get_logger().warning(
+                        'no LiDAR clearance data — exploring in place')
+                    self._enable_follower(True)
+                    self._set_state(State.EXPLORE)
+            if self._entry_move_started:
+                goal = PoseStamped()
+                goal.header.stamp = self.get_clock().now().to_msg()
+                goal.header.frame_id = 'map'
+                goal.pose.position.x = ex
+                goal.pose.position.y = ey
+                goal.pose.orientation.z = math.sin(self._lock['entry'][2] / 2.0)
+                goal.pose.orientation.w = math.cos(self._lock['entry'][2] / 2.0)
+                self._planner_goal_pub.publish(goal)
+                if now - self._state_t > self._entry_move_timeout:
+                    self.get_logger().warning(
+                        'entry move timeout — proceeding to EXPLORE')
+                    self._set_state(State.EXPLORE)
 
         elif st == State.EXPLORE:
             if self._mission_t0 is None:
@@ -318,24 +530,59 @@ class MissionManager(Node):
             self._tick_inspect(now)
 
         elif st == State.ASTAR_RTL:
-            # keep the home goal published until the planner reports arrival
-            if self._home is not None and not self._rtl_goal_reached:
+            # Exit routing (locked home): A* to P_entry (inside the entrance),
+            # then the straight exit segment P_entry -> P_home, then LAND.
+            if self._lock is not None and self._rtl_phase is None:
+                # entry phase only when an entry point was set (staged flow)
+                self._rtl_phase = ('entry'
+                                   if self._lock.get('entry') is not None
+                                   else 'exit')
+                self._rtl_goal_reached = False
+            goal_xy = None
+            if self._lock is not None:
+                if self._rtl_phase == 'entry' and \
+                        self._lock.get('entry') is not None:
+                    goal_xy = self._lock['entry'][:2]
+                    at_entry = self._rtl_goal_reached or (
+                        self._pose is not None and
+                        math.hypot(self._pose[0] - goal_xy[0],
+                                   self._pose[1] - goal_xy[1]) < 0.5)
+                    if at_entry:
+                        self.get_logger().info(
+                            'P_entry reached — exiting straight to P_home')
+                        self._rtl_phase = 'exit'
+                        self._rtl_goal_reached = False
+                if self._rtl_phase == 'exit':
+                    goal_xy = self._lock['home'][:2]
+            elif self._home is not None:
+                goal_xy = (self._home[0], self._home[1])
+            if goal_xy is not None and not self._rtl_goal_reached:
                 goal = PoseStamped()
                 goal.header.stamp = self.get_clock().now().to_msg()
                 goal.header.frame_id = 'map'
-                goal.pose.position.x = self._home[0]
-                goal.pose.position.y = self._home[1]
+                goal.pose.position.x = goal_xy[0]
+                goal.pose.position.y = goal_xy[1]
                 goal.pose.orientation.w = 1.0
                 self._planner_goal_pub.publish(goal)
             if now - self._state_t < 0.5:
                 self._enable_follower(True)
-            if self._rtl_goal_reached:
+            if self._lock is not None:
+                home_reached = self._rtl_phase == 'exit' and (
+                    self._rtl_goal_reached or
+                    (self._pose is not None and goal_xy is not None and
+                     math.hypot(self._pose[0] - goal_xy[0],
+                                self._pose[1] - goal_xy[1]) < 0.5))
+            else:
+                home_reached = self._rtl_goal_reached
+            if home_reached:
                 self.get_logger().info('home reached — landing')
                 self._enable_follower(False)
+                self._rtl_phase = None
                 self._set_state(State.LAND)
             elif now - self._state_t > 180.0:
                 self.get_logger().warning('RTL timeout — landing in place')
                 self._enable_follower(False)
+                self._rtl_phase = None
                 self._set_state(State.LAND)
 
         elif st == State.LAND:
